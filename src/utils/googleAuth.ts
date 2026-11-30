@@ -179,6 +179,18 @@ function normalizarErrorAuthGoogle(err: any): Error {
     return out;
   }
 
+  if (
+    rawMsg.toLowerCase().includes('access_denied') ||
+    rawMsg.toLowerCase().includes('403') ||
+    rawMsg.toLowerCase().includes('test')
+  ) {
+    const out = new Error(
+      'Google bloqueó el acceso (Error 403: access_denied) porque la pantalla de consentimiento OAuth en Google Cloud está en modo "Prueba". El administrador debe agregar tu Gmail en Google Cloud Console → Pantalla de consentimiento OAuth → Usuarios de prueba (o publicar la app).'
+    ) as Error & { code?: string };
+    out.code = code || 'auth/access-denied';
+    return out;
+  }
+
   if (err instanceof Error) return err;
   return new Error(rawMsg || 'Error autenticando con Google.');
 }

@@ -24,6 +24,20 @@ const MIME_GOOGLE_DOC = 'application/vnd.google-apps.document';
 const MIME_PDF = 'application/pdf';
 const MIME_XLSX = 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet';
 
+export interface PlanoElencoDetalle {
+  codigo: string;
+  descripcion?: string;
+  disciplina?: string;
+  revision?: string;
+  proyecto?: string;
+  estado?: string;
+  selloApc?: boolean;
+  observacionesAprobacion?: string;
+  ordenServicioCodigo?: string;
+  urlDrive?: string;
+  fecha?: string;
+}
+
 export interface ElencoArchivoAnalizado {
   id: string;
   name: string;
@@ -41,6 +55,7 @@ export interface ElencosDriveState {
   fuente: string;
   archivosAnalizados: ElencoArchivoAnalizado[];
   ultimaSincronizacion: string | null;
+  detallesPlanos?: PlanoElencoDetalle[];
 }
 
 function crearEstadoBaseElencos(): ElencosDriveState {
@@ -82,6 +97,7 @@ export function cargarElencosDriveStore(): ElencosDriveState {
             ? parsed.archivosAnalizados
             : [],
           ultimaSincronizacion: parsed.ultimaSincronizacion || null,
+          detallesPlanos: Array.isArray(parsed.detallesPlanos) ? parsed.detallesPlanos : [],
         };
       }
     }
@@ -400,12 +416,82 @@ function esPestanaReferenciaOficialElenco(sheetName: string): boolean {
   );
 }
 
+const FRENTE_NOMBRE_CANONICO: Record<FrenteKey, string> = {
+  LAT: 'LAT El Bracho - Villa Quinteros',
+  Leales: 'ET Leales',
+  'Villa Quinteros': 'ET Villa Quinteros',
+  Bracho: 'ET El Bracho',
+};
+
+function normalizarEstadoDesdeCelda(rawEstado: string, rawObs: string): {
+  estado?: string;
+  selloApc?: boolean;
+} {
+  const est = normalizar(rawEstado);
+  const obs = normalizar(rawObs);
+  const combined = `${est} ${obs}`.trim();
+  if (!combined) return {};
+
+  const tieneAprob =
+    est.includes('aprob') || /\bapc\b/.test(est) || est.includes('apto para construccion');
+  const tieneObs =
+    combined.includes('observ') ||
+    /\bc\/\s*obs\b/.test(combined) ||
+    combined.includes('con reparo') ||
+    combined.includes('condicion');
+
+  if (tieneAprob && tieneObs) {
+    return { estado: 'Aprobado con Observaciones', selloApc: true };
+  }
+  if (tieneAprob) {
+    return { estado: 'Aprobado', selloApc: true };
+  }
+  if (est.includes('rechaz') || est.includes('observ')) {
+    return { estado: 'Observado', selloApc: false };
+  }
+  if (est) {
+    return { estado: rawEstado.trim().slice(0, 64), selloApc: false };
+  }
+  return {};
+}
+
+function registrarDetallePlano(
+  detalle: PlanoElencoDetalle,
+  mapaDetalles?: Map<string, PlanoElencoDetalle>
+) {
+  if (!mapaDetalles) return;
+  const key = detalle.codigo.toUpperCase().replace(/[^A-Z0-9]/g, '');
+  if (!key) return;
+  const prev = mapaDetalles.get(key);
+  if (!prev) {
+    mapaDetalles.set(key, detalle);
+    return;
+  }
+  mapaDetalles.set(key, {
+    codigo: prev.codigo,
+    descripcion: detalle.descripcion || prev.descripcion,
+    disciplina: detalle.disciplina || prev.disciplina,
+    revision: detalle.revision || prev.revision,
+    proyecto: detalle.proyecto || prev.proyecto,
+    estado:
+      detalle.estado && (!prev.estado || detalle.selloApc || /observ/i.test(detalle.estado))
+        ? detalle.estado
+        : prev.estado || detalle.estado,
+    selloApc: Boolean(prev.selloApc || detalle.selloApc),
+    observacionesAprobacion: detalle.observacionesAprobacion || prev.observacionesAprobacion,
+    ordenServicioCodigo: detalle.ordenServicioCodigo || prev.ordenServicioCodigo,
+    urlDrive: detalle.urlDrive || prev.urlDrive,
+    fecha: detalle.fecha || prev.fecha,
+  });
+}
+
 function extraerCodigosDeHojaTabular(
   ws: XLSX.WorkSheet,
   sheetName: string,
   fileName: string,
   ruta: string,
-  mapaDestino: Map<string, { codigo: string; frente: FrenteKey | null }>
+  mapaDestino: Map<string, { codigo: string; frente: FrenteKey | null }>,
+  mapaDetalles?: Map<string, PlanoElencoDetalle>
 ): number {
   const rows = XLSX.utils.sheet_to_json<any[]>(ws, { header: 1, defval: '' });
   if (rows.length === 0) return 0;
@@ -413,6 +499,14 @@ function extraerCodigosDeHojaTabular(
   let headerIdx = -1;
   let colCodigo = -1;
   let colProyecto = -1;
+  let colDescripcion = -1;
+  let colDisciplina = -1;
+  let colRevision = -1;
+  let colEstado = -1;
+  let colObs = -1;
+  let colOs = -1;
+  let colUrl = -1;
+  let colFecha = -1;
 
   for (let r = 0; r < Math.min(rows.length, 15); r++) {
     const row = rows[r];
@@ -420,6 +514,14 @@ function extraerCodigosDeHojaTabular(
 
     let tmpCod = -1;
     let tmpProy = -1;
+    let tmpDesc = -1;
+    let tmpDisc = -1;
+    let tmpRev = -1;
+    let tmpEst = -1;
+    let tmpObs = -1;
+    let tmpOs = -1;
+    let tmpUrl = -1;
+    let tmpFecha = -1;
 
     for (let c = 0; c < row.length; c++) {
       const h = normalizar(String(row[c] ?? ''));
@@ -437,6 +539,43 @@ function extraerCodigosDeHojaTabular(
         (h.includes('proyecto') || h.includes('obra') || h === 'frente')
       ) {
         tmpProy = c;
+      } else if (
+        tmpDesc === -1 &&
+        (h.includes('descripcion') || h === 'titulo' || h.includes('nombre del plano') || h === 'objeto')
+      ) {
+        tmpDesc = c;
+      } else if (
+        tmpDisc === -1 &&
+        (h.includes('disciplina') || h.includes('especialidad') || h === 'area')
+      ) {
+        tmpDisc = c;
+      } else if (tmpRev === -1 && (h === 'rev' || h.includes('revision'))) {
+        tmpRev = c;
+      } else if (
+        tmpOs === -1 &&
+        (h.includes('orden de servicio') || h === 'os' || h.includes('os aprob') || h.includes('nota aprob'))
+      ) {
+        tmpOs = c;
+      } else if (
+        tmpObs === -1 &&
+        (h.includes('observ') || h.includes('comentario') || h === 'nota' || h === 'notas')
+      ) {
+        tmpObs = c;
+      } else if (
+        tmpEst === -1 &&
+        (h.includes('estado') || h.includes('situacion') || h === 'status' || h === 'apc' || h.includes('aprobacion'))
+      ) {
+        tmpEst = c;
+      } else if (
+        tmpUrl === -1 &&
+        (h.includes('drive') || h === 'url' || h === 'link' || h.includes('enlace'))
+      ) {
+        tmpUrl = c;
+      } else if (
+        tmpFecha === -1 &&
+        (h === 'fecha' || h.includes('fecha apc') || h.includes('fecha aprob') || h.includes('fecha emision'))
+      ) {
+        tmpFecha = c;
       }
     }
 
@@ -444,6 +583,14 @@ function extraerCodigosDeHojaTabular(
       headerIdx = r;
       colCodigo = tmpCod;
       colProyecto = tmpProy;
+      colDescripcion = tmpDesc;
+      colDisciplina = tmpDisc;
+      colRevision = tmpRev;
+      colEstado = tmpEst;
+      colObs = tmpObs;
+      colOs = tmpOs;
+      colUrl = tmpUrl;
+      colFecha = tmpFecha;
       break;
     }
   }
@@ -458,19 +605,75 @@ function extraerCodigosDeHojaTabular(
       if (!rawCod) continue;
 
       const rawProy = colProyecto >= 0 ? String(row[colProyecto] ?? '').trim() : '';
-      const contexto = `${sheetName} ${fileName} ${ruta}`;
-
-      const matchOf = rawCod.match(REGEX_CODIGO_OFICIAL);
-      if (matchOf && matchOf.length > 0) {
-        for (const m of matchOf) {
-          if (registrarCodigoEnMapa(m, rawProy, contexto, mapaDestino)) {
-            agregados++;
+      const rawDesc = colDescripcion >= 0 ? String(row[colDescripcion] ?? '').trim() : '';
+      const rawDisc = colDisciplina >= 0 ? String(row[colDisciplina] ?? '').trim() : '';
+      const rawRev = colRevision >= 0 ? String(row[colRevision] ?? '').trim() : '';
+      const rawEst = colEstado >= 0 ? String(row[colEstado] ?? '').trim() : '';
+      const rawObs = colObs >= 0 ? String(row[colObs] ?? '').trim() : '';
+      const rawOs = colOs >= 0 ? String(row[colOs] ?? '').trim() : '';
+      const rawFecha = colFecha >= 0 ? String(row[colFecha] ?? '').trim() : '';
+      let rawUrl = colUrl >= 0 ? String(row[colUrl] ?? '').trim() : '';
+      if (!rawUrl) {
+        const cellCodeRef = XLSX.utils.encode_cell({ r, c: colCodigo });
+        const linkTarget = ws[cellCodeRef]?.l?.Target;
+        if (typeof linkTarget === 'string' && linkTarget.includes('drive.google.com')) {
+          rawUrl = linkTarget.trim();
+        } else if (colUrl >= 0) {
+          const cellUrlRef = XLSX.utils.encode_cell({ r, c: colUrl });
+          const urlTarget = ws[cellUrlRef]?.l?.Target;
+          if (typeof urlTarget === 'string' && urlTarget.trim()) {
+            rawUrl = urlTarget.trim();
           }
         }
-      } else {
-        const candidatoUnico = rawCod.split(/\s+/)[0] || rawCod;
-        if (registrarCodigoEnMapa(candidatoUnico, rawProy, contexto, mapaDestino)) {
+      }
+
+      const contexto = `${sheetName} ${fileName} ${ruta}`;
+      const matchOf = rawCod.match(REGEX_CODIGO_OFICIAL);
+      const codigosFila =
+        matchOf && matchOf.length > 0
+          ? matchOf
+          : [rawCod.split(/\s+/)[0] || rawCod];
+
+      for (const codCand of codigosFila) {
+        if (registrarCodigoEnMapa(codCand, rawProy, contexto, mapaDestino)) {
           agregados++;
+        }
+        const cleanCod = codCand.toUpperCase().replace(/_/g, '-').trim();
+        if (esCodigoPlanoValido(cleanCod)) {
+          const frenteClas = clasificarFrente(cleanCod, rawProy, contexto);
+          const estadoInfo = normalizarEstadoDesdeCelda(rawEst, rawObs);
+          const osMatch = `${rawOs} ${rawEst} ${rawObs}`.match(/\b(?:OS|O\.?S\.?)[-_\s.]*(\d{1,4})\b/i);
+          const osCanon = osMatch
+            ? `OS-${osMatch[1].padStart(3, '0')}`
+            : rawOs
+              ? rawOs.slice(0, 40)
+              : undefined;
+
+          if (
+            estadoInfo.estado ||
+            rawObs ||
+            osCanon ||
+            rawUrl ||
+            rawDesc ||
+            rawRev
+          ) {
+            registrarDetallePlano(
+              {
+                codigo: cleanCod,
+                ...(rawDesc ? { descripcion: rawDesc.slice(0, 400) } : {}),
+                ...(rawDisc ? { disciplina: rawDisc.slice(0, 120) } : {}),
+                ...(rawRev ? { revision: rawRev.slice(0, 32) } : {}),
+                ...(frenteClas ? { proyecto: FRENTE_NOMBRE_CANONICO[frenteClas] } : rawProy ? { proyecto: rawProy } : {}),
+                ...(estadoInfo.estado ? { estado: estadoInfo.estado } : {}),
+                ...(typeof estadoInfo.selloApc === 'boolean' ? { selloApc: estadoInfo.selloApc } : {}),
+                ...(rawObs ? { observacionesAprobacion: rawObs.slice(0, 800) } : {}),
+                ...(osCanon ? { ordenServicioCodigo: osCanon } : {}),
+                ...(rawUrl ? { urlDrive: rawUrl.slice(0, 500) } : {}),
+                ...(rawFecha ? { fecha: rawFecha.slice(0, 40) } : {}),
+              },
+              mapaDetalles
+            );
+          }
         }
       }
     }
@@ -628,6 +831,7 @@ export async function sincronizarElencosDesdeGoogleDrive(params: {
   });
 
   const mapaCodigosCarpeta = new Map<string, { codigo: string; frente: FrenteKey | null }>();
+  const mapaDetallesPlanos = new Map<string, PlanoElencoDetalle>();
   const archivosAnalizados: ElencoArchivoAnalizado[] = [];
   let mejorResumen: {
     totalResumen: number;
@@ -680,7 +884,24 @@ export async function sincronizarElencosDesdeGoogleDrive(params: {
             sheetName,
             file.name,
             ruta,
-            mapaArchivo
+            mapaArchivo,
+            mapaDetallesPlanos
+          );
+        }
+
+        // Además revisar pestañas de seguimiento/control/matriz por si contienen columnas de estado APC/observaciones/OS
+        for (const sheetName of wb.SheetNames) {
+          if (hojasARevisar.includes(sheetName)) continue;
+          const sNorm = normalizar(sheetName);
+          if (sNorm.includes('resumen') || sNorm.includes('tablero')) continue;
+          const ws = wb.Sheets[sheetName];
+          extraerCodigosDeHojaTabular(
+            ws,
+            sheetName,
+            file.name,
+            ruta,
+            new Map<string, { codigo: string; frente: FrenteKey | null }>(),
+            mapaDetallesPlanos
           );
         }
 
@@ -885,6 +1106,7 @@ export async function sincronizarElencosDesdeGoogleDrive(params: {
     fuente,
     archivosAnalizados,
     ultimaSincronizacion: new Date().toISOString(),
+    detallesPlanos: Array.from(mapaDetallesPlanos.values()).slice(0, 1500),
   };
 
   guardarElencosDriveStore(nuevoEstado);

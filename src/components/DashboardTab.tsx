@@ -1,12 +1,19 @@
-import React, { useState } from 'react';
-import { RefreshCw, ExternalLink } from 'lucide-react';
+import React, { useMemo, useState } from 'react';
+import { RefreshCw, ExternalLink, Cpu } from 'lucide-react';
 import { useApp } from '../context/AppContext';
 import { FRENTES_OBRA, matchPlanoFrente } from '../data/initialData';
 import { esErrorPopupBloqueado } from '../utils/googleAuth';
+import {
+  consolidarCatalogoPlanos,
+  esDocumentoEquipamiento,
+  evaluarAprobacionPlano,
+  extraerEquipamientoAprobado,
+} from '../utils/planoAprobacion';
 
 export const DashboardTab: React.FC = () => {
   const {
     planos,
+    notasLibro,
     megabytesR2,
     totalPlanificados,
     planificadosPorFrente,
@@ -17,19 +24,77 @@ export const DashboardTab: React.FC = () => {
     conectarGoogleDriveChat,
     setActiveTab,
     setSelectedFrenteFilter,
+    setSelectedEstadoPlanoFilter,
+    setSelectedPlanosSubVista,
   } = useApp();
 
   const [sincronizandoElenco, setSincronizandoElenco] = useState(false);
   const [errorElenco, setErrorElenco] = useState<string | null>(null);
 
-  const totalEmitidos = planos.length;
-  const totalApc = planos.filter(p => p.selloApc === true).length;
+  const planosConsolidados = useMemo(
+    () => consolidarCatalogoPlanos(planos, notasLibro),
+    [planos, notasLibro]
+  );
+
+  const totalEmitidos = planosConsolidados.length;
+  const { totalApcDirecto, totalApcConObs, totalAprobadosAny } = useMemo(() => {
+    let directo = 0;
+    let conObs = 0;
+    for (const p of planosConsolidados) {
+      const ev = evaluarAprobacionPlano(p, notasLibro);
+      if (ev.esAprobadoConObs) conObs++;
+      else if (ev.esAprobadoDirecto) directo++;
+    }
+    return {
+      totalApcDirecto: directo,
+      totalApcConObs: conObs,
+      totalAprobadosAny: directo + conObs,
+    };
+  }, [planosConsolidados, notasLibro]);
+
+  const equipamientoStats = useMemo(() => {
+    const lista = extraerEquipamientoAprobado(notasLibro);
+    let aprobados = 0;
+    let secc = 0;
+    let desc = 0;
+    let cajas = 0;
+    for (const item of lista) {
+      if (item.estado === 'aprobado' || item.estado === 'aprobado_con_observaciones') {
+        aprobados++;
+        if (item.categoria === 'Seccionadores') secc++;
+        else if (item.categoria === 'Descargadores') desc++;
+        else if (item.categoria === 'Cajas de Comando') cajas++;
+      }
+    }
+    return {
+      total: lista.length,
+      aprobados,
+      secc,
+      desc,
+      cajas,
+    };
+  }, [notasLibro]);
+
   const pctGlobal = totalPlanificados > 0 
     ? ((totalEmitidos / totalPlanificados) * 100).toFixed(1) 
     : "0.0";
 
   const handleSelectFrente = (frenteId: string) => {
+    setSelectedPlanosSubVista('planos');
+    setSelectedEstadoPlanoFilter('todos');
     setSelectedFrenteFilter(frenteId);
+    setActiveTab('planos');
+  };
+
+  const handleVerPlanosAprobados = () => {
+    setSelectedPlanosSubVista('planos');
+    setSelectedFrenteFilter('TODOS');
+    setSelectedEstadoPlanoFilter('aprobados_todos');
+    setActiveTab('planos');
+  };
+
+  const handleVerEquipamientoAprobado = () => {
+    setSelectedPlanosSubVista('equipamiento');
     setActiveTab('planos');
   };
 
@@ -63,8 +128,8 @@ export const DashboardTab: React.FC = () => {
           </div>
         </div>
 
-        {/* Grilla 3 Métricas Destacadas */}
-        <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5 sm:gap-3.5 mb-3.5 sm:mb-5">
+        {/* Grilla 4 Métricas Destacadas */}
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5 sm:gap-3.5 mb-3.5 sm:mb-5">
           <div className="metric-pill rounded-xl p-3 sm:p-4 flex items-center justify-between gap-2">
             <div className="min-w-0">
               <div className="text-[10px] sm:text-[11px] text-slate-400 font-semibold uppercase tracking-wider">Planos Registrados</div>
@@ -75,15 +140,59 @@ export const DashboardTab: React.FC = () => {
             </div>
           </div>
 
-          <div className="metric-pill rounded-xl p-3 sm:p-4 flex items-center justify-between gap-2 border-emerald-900/40 bg-emerald-950/20">
+          <button
+            type="button"
+            onClick={handleVerPlanosAprobados}
+            className="metric-pill rounded-xl p-3 sm:p-4 flex items-center justify-between gap-2 border-emerald-900/40 bg-emerald-950/20 hover:border-emerald-500/60 hover:bg-emerald-950/35 text-left transition-colors cursor-pointer"
+            title="Ver directamente los planos de ingeniería aprobados y aprobados con observaciones"
+          >
             <div className="min-w-0">
-              <div className="text-[10px] sm:text-[11px] text-emerald-400 font-semibold uppercase tracking-wider">Aprobados Sello APC</div>
-              <div className="text-lg sm:text-2xl font-extrabold text-emerald-400 font-mono tabular-nums mt-0.5 sm:mt-1">{totalApc}</div>
+              <div className="text-[10px] sm:text-[11px] text-emerald-400 font-semibold uppercase tracking-wider">
+                Planos Aprobados y c/ Obs.
+              </div>
+              <div className="flex items-baseline gap-2 mt-0.5 sm:mt-1">
+                <span className="text-lg sm:text-2xl font-extrabold text-emerald-400 font-mono tabular-nums">
+                  {totalAprobadosAny}
+                </span>
+                <span className="text-[10px] text-slate-400 font-mono tabular-nums">
+                  ({totalApcDirecto} APC{totalApcConObs > 0 ? ` · ${totalApcConObs} c/ obs` : ''})
+                </span>
+              </div>
+              <div className="text-[10px] text-emerald-300/90 mt-0.5 font-medium">
+                Ver planos y Orden de Servicio ➔
+              </div>
             </div>
             <div className="w-8 h-8 sm:w-10 sm:h-10 rounded-xl bg-emerald-900/40 flex items-center justify-center text-base sm:text-lg text-emerald-300 border border-emerald-700/40 shrink-0">
               ✅
             </div>
-          </div>
+          </button>
+
+          <button
+            type="button"
+            onClick={handleVerEquipamientoAprobado}
+            className="metric-pill rounded-xl p-3 sm:p-4 flex items-center justify-between gap-2 border-teal-900/40 bg-teal-950/20 hover:border-teal-500/60 hover:bg-teal-950/35 text-left transition-colors cursor-pointer"
+            title="Ver seccionadores, descargadores, cajas de comando e interruptores evaluados por OS"
+          >
+            <div className="min-w-0">
+              <div className="text-[10px] sm:text-[11px] text-teal-400 font-semibold uppercase tracking-wider">
+                Equipamiento Aprobado
+              </div>
+              <div className="flex items-baseline gap-2 mt-0.5 sm:mt-1">
+                <span className="text-lg sm:text-2xl font-extrabold text-teal-300 font-mono tabular-nums">
+                  {equipamientoStats.aprobados}
+                </span>
+                <span className="text-[10px] text-slate-400 font-mono tabular-nums truncate">
+                  ({equipamientoStats.secc} Secc. · {equipamientoStats.desc} Desc. · {equipamientoStats.cajas} Cajas)
+                </span>
+              </div>
+              <div className="text-[10px] text-teal-300/90 mt-0.5 font-medium">
+                Ver equipamiento y OS ➔
+              </div>
+            </div>
+            <div className="w-8 h-8 sm:w-10 sm:h-10 rounded-xl bg-teal-900/40 flex items-center justify-center text-teal-300 border border-teal-700/40 shrink-0">
+              <Cpu className="w-4 h-4 sm:w-5 sm:h-5" />
+            </div>
+          </button>
 
           <div className="metric-pill rounded-xl p-3 sm:p-4 flex items-center justify-between gap-2 border-sky-900/40 bg-sky-950/20">
             <div className="min-w-0">
@@ -176,7 +285,9 @@ export const DashboardTab: React.FC = () => {
       {/* Grilla de Frentes de Obra */}
       <div className="grid grid-cols-1 md:grid-cols-2 gap-3 sm:gap-4">
         {FRENTES_OBRA.map(frente => {
-          const planosFrente = planos.filter(p => matchPlanoFrente(p.proyecto, frente.id));
+          const planosFrente = planos.filter(
+            p => !esDocumentoEquipamiento(p.codigo, p.descripcion) && matchPlanoFrente(p.proyecto, frente.id)
+          );
           const totalFrente =
             Number(planificadosPorFrente[frente.id]) > 0
               ? Number(planificadosPorFrente[frente.id])

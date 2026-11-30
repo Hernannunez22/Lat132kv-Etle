@@ -467,7 +467,9 @@ export const AuthProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
   const conectarNubeDispositivos = useCallback(async () => {
     setCloudSyncStatus('conectando');
     try {
-      const res = await signInWithGoogleDrive({ forceConsent: false, includeDriveScope: true });
+      // Iniciar sesión solo con identidad básica de Google (email/perfil) para evitar bloqueos por scopes restringidos de Drive al loguearse.
+      // El permiso de Google Drive se solicita aparte cuando el usuario conecta Drive explícitamente.
+      const res = await signInWithGoogleDrive({ forceConsent: false, includeDriveScope: false });
       void (res?.accessToken || getGoogleDriveAccessToken());
     } catch (err) {
       setCloudSyncStatus('error');

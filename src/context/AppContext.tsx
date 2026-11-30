@@ -24,13 +24,14 @@ import {
   NotaLibro,
   NotaPedidoIngenieria,
   EstadoCompromiso,
+  FiltroEstadoPlano,
+  PlanosSubVista,
   PrecisionNivelId,
   GeminiPrecisionState,
   PoliticaLimiteModelo,
   DriveConnectionState,
 } from '../types';
 import { apiFetch, tryReadJsonResponse } from '../utils/apiClient';
-import { DEFAULT_ELENCOS_FOLDER_ID } from '../utils/googleAuth';
 import {
   WorkspaceInviteRecord,
   backfillWorkspaceMemberUids,
@@ -91,6 +92,8 @@ interface AppContextType {
   megabytesR2: string;
   activeTab: TabType;
   selectedFrenteFilter: string;
+  selectedEstadoPlanoFilter: FiltroEstadoPlano;
+  selectedPlanosSubVista: PlanosSubVista;
   isSyncing: boolean;
   notasCampo: string;
   audiosCampo: NotaAudio[];
@@ -118,6 +121,8 @@ interface AppContextType {
   isPliegosModalOpen: boolean;
   setActiveTab: (tab: TabType) => void;
   setSelectedFrenteFilter: (filter: string) => void;
+  setSelectedEstadoPlanoFilter: (filter: FiltroEstadoPlano) => void;
+  setSelectedPlanosSubVista: (vista: PlanosSubVista) => void;
   setIsSettingsOpen: (open: boolean) => void;
   setIsHitosModalOpen: (open: boolean) => void;
   setIsPliegosModalOpen: (open: boolean) => void;
@@ -398,9 +403,7 @@ const AppAggregator: React.FC<{ children: ReactNode }> = ({ children }) => {
     setPlanos,
     hitos,
     setHitos,
-    setTotalPlanificados,
-    setPlanificadosPorFrente,
-    setElencosMeta,
+    aplicarResultadoElencos,
     setMegabytesR2,
     ultimoInforme,
     setUltimoInformeState,
@@ -564,23 +567,7 @@ const AppAggregator: React.FC<{ children: ReactNode }> = ({ children }) => {
         if (resElencos.ok && !cancelado) {
           const elData = await tryReadJsonResponse(resElencos);
           if (elData?.exito) {
-            if (
-              Number.isFinite(Number(elData.totalPlanificados)) &&
-              Number(elData.totalPlanificados) > 0
-            ) {
-              setTotalPlanificados(Math.round(Number(elData.totalPlanificados)));
-            }
-            if (elData.porFrente && typeof elData.porFrente === 'object') {
-              setPlanificadosPorFrente(elData.porFrente);
-            }
-            setElencosMeta({
-              fuente: String(elData.fuente || 'Seguimiento de Elencos (Base 543)'),
-              ultimaSincronizacion: elData.ultimaSincronizacion || null,
-              archivosAnalizados: Array.isArray(elData.archivosAnalizados)
-                ? elData.archivosAnalizados.length
-                : 0,
-              folderId: String(elData.folderId || DEFAULT_ELENCOS_FOLDER_ID),
-            });
+            aplicarResultadoElencos(elData);
           }
         }
       } catch {}
@@ -603,9 +590,7 @@ const AppAggregator: React.FC<{ children: ReactNode }> = ({ children }) => {
     setInterferencias,
     setNotasLibro,
     setDriveDocsCount,
-    setTotalPlanificados,
-    setPlanificadosPorFrente,
-    setElencosMeta,
+    aplicarResultadoElencos,
   ]);
 
   // Orquestador en tiempo real con Firestore al iniciar sesión en un workspace
@@ -873,12 +858,16 @@ const AppAggregator: React.FC<{ children: ReactNode }> = ({ children }) => {
       invitedEmailHint: ui.invitedEmailHint,
       activeTab: ui.activeTab,
       selectedFrenteFilter: ui.selectedFrenteFilter,
+      selectedEstadoPlanoFilter: ui.selectedEstadoPlanoFilter,
+      selectedPlanosSubVista: ui.selectedPlanosSubVista,
       isSyncing: ui.isSyncing,
       isSettingsOpen: ui.isSettingsOpen,
       isHitosModalOpen: ui.isHitosModalOpen,
       isPliegosModalOpen: ui.isPliegosModalOpen,
       setActiveTab: ui.setActiveTab,
       setSelectedFrenteFilter: ui.setSelectedFrenteFilter,
+      setSelectedEstadoPlanoFilter: ui.setSelectedEstadoPlanoFilter,
+      setSelectedPlanosSubVista: ui.setSelectedPlanosSubVista,
       setIsSettingsOpen: ui.setIsSettingsOpen,
       setIsHitosModalOpen: ui.setIsHitosModalOpen,
       setIsPliegosModalOpen: ui.setIsPliegosModalOpen,

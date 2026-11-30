@@ -1,3 +1,44 @@
+export type EstadoAprobacionPlano =
+  | 'aprobado'
+  | 'aprobado_con_observaciones'
+  | 'observado'
+  | 'en_revision';
+
+export type FiltroEstadoPlano =
+  | 'todos'
+  | 'aprobados_todos'
+  | 'aprobado'
+  | 'aprobado_con_observaciones'
+  | 'en_revision';
+
+export type PlanosSubVista = 'planos' | 'equipamiento';
+
+export type CategoriaEquipamiento =
+  | 'Seccionadores'
+  | 'Descargadores'
+  | 'Cajas de Comando'
+  | 'Interruptores'
+  | 'Reactores / Transformadores'
+  | 'Otro Equipamiento';
+
+export interface EquipamientoAprobadoItem {
+  id: string;
+  codigo: string;
+  revision: string;
+  descripcion: string;
+  categoria: CategoriaEquipamiento;
+  marca?: string;
+  frente: string;
+  estado: EstadoAprobacionPlano;
+  calificacionRaw: string;
+  observacionTexto: string | null;
+  fecha: string;
+  ordenServicio: NotaLibro;
+  ordenServicioCodigo: string;
+  notaOriginante: NotaLibro | null;
+  driveCarpetaUrl: string | null;
+}
+
 export interface Plano {
   codigo: string;
   descripcion: string;
@@ -11,6 +52,8 @@ export interface Plano {
   fecha?: string;
   fechaDocumento?: string;
   fechaSubida?: string;
+  ordenServicioCodigo?: string;
+  observacionesAprobacion?: string;
 }
 
 export interface Hito {

@@ -1,11 +1,15 @@
 import React, { createContext, useContext, useState, useMemo, ReactNode } from 'react';
-import { TabType } from '../types';
+import { FiltroEstadoPlano, PlanosSubVista, TabType } from '../types';
 
 export interface UIContextType {
   activeTab: TabType;
   setActiveTab: (tab: TabType) => void;
   selectedFrenteFilter: string;
   setSelectedFrenteFilter: (filter: string) => void;
+  selectedEstadoPlanoFilter: FiltroEstadoPlano;
+  setSelectedEstadoPlanoFilter: (filter: FiltroEstadoPlano) => void;
+  selectedPlanosSubVista: PlanosSubVista;
+  setSelectedPlanosSubVista: (vista: PlanosSubVista) => void;
   connectionStatus: string;
   setConnectionStatus: (status: string) => void;
   isSyncing: boolean;
@@ -24,6 +28,10 @@ const UIContext = createContext<UIContextType | undefined>(undefined);
 export const UIProvider: React.FC<{ children: ReactNode }> = ({ children }) => {
   const [activeTab, setActiveTab] = useState<TabType>('dashboard');
   const [selectedFrenteFilter, setSelectedFrenteFilter] = useState<string>('TODOS');
+  const [selectedEstadoPlanoFilter, setSelectedEstadoPlanoFilter] =
+    useState<FiltroEstadoPlano>('todos');
+  const [selectedPlanosSubVista, setSelectedPlanosSubVista] =
+    useState<PlanosSubVista>('planos');
   const [connectionStatus, setConnectionStatus] = useState<string>('Conectado');
   const [isSyncing, setIsSyncing] = useState<boolean>(false);
 
@@ -54,6 +62,10 @@ export const UIProvider: React.FC<{ children: ReactNode }> = ({ children }) => {
       setActiveTab,
       selectedFrenteFilter,
       setSelectedFrenteFilter,
+      selectedEstadoPlanoFilter,
+      setSelectedEstadoPlanoFilter,
+      selectedPlanosSubVista,
+      setSelectedPlanosSubVista,
       connectionStatus,
       setConnectionStatus,
       isSyncing,
@@ -69,6 +81,8 @@ export const UIProvider: React.FC<{ children: ReactNode }> = ({ children }) => {
     [
       activeTab,
       selectedFrenteFilter,
+      selectedEstadoPlanoFilter,
+      selectedPlanosSubVista,
       connectionStatus,
       isSyncing,
       isSettingsOpen,

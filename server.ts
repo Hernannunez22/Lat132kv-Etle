@@ -75,6 +75,8 @@ import {
   sincronizarDocsTecnicosDriveCarpeta,
   extraerTerminosBusquedaDrive,
   verificarConexionDrive,
+  buscarArchivosPlanoEnDrive,
+  descargarArchivoDriveParaPreview,
 } from './server/driveDocumentos';
 import { analizarYExpandirConsulta } from './server/semanticSearch';
 import {
@@ -1118,6 +1120,82 @@ app.post('/api/drive/verificar', async (req, res) => {
       conectado: false,
       permisoLecturaDrive: httpStatus !== 403,
       error: err?.message || 'No se pudo verificar la conexión con Google Drive.',
+    });
+  }
+});
+
+app.get('/api/drive/buscar-archivo', async (req, res) => {
+  try {
+    const authHeader = String(req.headers.authorization || '');
+    const accessToken = authHeader.replace(/^Bearer\s+/i, '').trim();
+    if (!accessToken) {
+      res.status(401).json({
+        exito: false,
+        error: 'Se requiere conectar Google Drive para buscar archivos por código.',
+      });
+      return;
+    }
+
+    const codigo = String(req.query?.codigo || '').trim();
+    if (!codigo || codigo.length < 3) {
+      res.status(400).json({ exito: false, error: 'Parámetro codigo requerido (mín. 3 caracteres).' });
+      return;
+    }
+
+    const archivos = await buscarArchivosPlanoEnDrive({ accessToken, codigo });
+    res.json({ exito: true, archivos });
+  } catch (err: any) {
+    const status = Number(err?.status) === 401 ? 401 : Number(err?.status) === 403 ? 403 : 500;
+    res.status(status).json({
+      exito: false,
+      error:
+        status === 401
+          ? 'Tu sesión de Google Drive expiró. Vuelve a conectar Google Drive.'
+          : err?.message || 'Error buscando archivo en Google Drive.',
+    });
+  }
+});
+
+app.get('/api/drive/archivo/:fileId', async (req, res) => {
+  try {
+    const authHeader = String(req.headers.authorization || '');
+    const accessToken = authHeader.replace(/^Bearer\s+/i, '').trim();
+    if (!accessToken) {
+      res.status(401).json({
+        exito: false,
+        error: 'Se requiere conectar Google Drive para previsualizar este archivo.',
+      });
+      return;
+    }
+
+    const { fileId } = req.params;
+    const { buffer, contentType, fileName } = await descargarArchivoDriveParaPreview({
+      fileId,
+      accessToken,
+    });
+
+    const safeFileName = (fileName || 'documento.pdf').replace(/["\r\n\\]/g, '_');
+    res.setHeader('Content-Type', contentType || 'application/pdf');
+    res.setHeader('Content-Disposition', `inline; filename="${safeFileName}"`);
+    res.setHeader('Cache-Control', 'private, max-age=300');
+    res.send(buffer);
+  } catch (err: any) {
+    const status =
+      Number(err?.status) === 400
+        ? 400
+        : Number(err?.status) === 401
+          ? 401
+          : Number(err?.status) === 403
+            ? 403
+            : Number(err?.status) === 413
+              ? 413
+              : 500;
+    res.status(status).json({
+      exito: false,
+      error:
+        status === 401
+          ? 'Tu sesión de Google Drive expiró. Vuelve a conectar Google Drive.'
+          : err?.message || 'No se pudo obtener el archivo desde Google Drive.',
     });
   }
 });

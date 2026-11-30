@@ -948,3 +948,121 @@ export async function verificarConexionDrive(params: {
         : {}),
   };
 }
+
+export interface DriveArchivoEncontrado {
+  id: string;
+  name: string;
+  mimeType: string;
+  webViewLink?: string;
+  modifiedTime?: string;
+  size?: string;
+}
+
+export async function buscarArchivosPlanoEnDrive(params: {
+  accessToken: string;
+  codigo: string;
+}): Promise<DriveArchivoEncontrado[]> {
+  const codigoLimpio = String(params.codigo || '').trim().toUpperCase();
+  if (!codigoLimpio || codigoLimpio.length < 3) return [];
+
+  const codigoAltUnderscore = codigoLimpio.replace(/-/g, '_');
+  const codigoAltHyphen = codigoLimpio.replace(/_/g, '-');
+  const baseSinRev = codigoAltHyphen.replace(/[-_\s]*(?:REV|R)?[-_\s]*(?:EO|APC|0|[A-Z])$/i, '').trim();
+
+  const terminos = Array.from(
+    new Set([codigoLimpio, codigoAltUnderscore, codigoAltHyphen, baseSinRev].filter(t => t.length >= 4))
+  ).slice(0, 4);
+
+  const nameClauses = terminos
+    .map(t => `name contains '${escaparQueryDrive(t)}'`)
+    .join(' or ');
+  const q = encodeURIComponent(
+    `trashed = false and mimeType != '${MIME_FOLDER}' and (${nameClauses})`
+  );
+  const fields = encodeURIComponent(
+    'files(id,name,mimeType,modifiedTime,webViewLink,size)'
+  );
+  const url = `https://www.googleapis.com/drive/v3/files?q=${q}&fields=${fields}&pageSize=20&orderBy=modifiedTime desc&supportsAllDrives=true&includeItemsFromAllDrives=true`;
+
+  const res = await driveFetchJson<{ files?: DriveArchivoEncontrado[] }>(
+    url,
+    params.accessToken,
+    9000
+  );
+  const files = Array.isArray(res.files) ? res.files : [];
+
+  return files.sort((a, b) => {
+    const score = (f: DriveArchivoEncontrado) => {
+      const nUp = String(f.name || '').toUpperCase().replace(/_/g, '-');
+      let s = 0;
+      if (nUp.includes(codigoAltHyphen)) s += 100;
+      else if (baseSinRev && nUp.includes(baseSinRev)) s += 55;
+      if (f.mimeType === MIME_PDF || nUp.endsWith('.PDF')) s += 40;
+      if (/APC|APROBAD|FIRMADO|SELLAD/.test(nUp)) s += 20;
+      if (/\.(DWG|RAR|ZIP)$/i.test(nUp)) s -= 15;
+      return s;
+    };
+    return score(b) - score(a);
+  });
+}
+
+export async function descargarArchivoDriveParaPreview(params: {
+  fileId: string;
+  accessToken: string;
+}): Promise<{ buffer: Buffer; contentType: string; fileName: string }> {
+  const fileId = String(params.fileId || '').trim();
+  if (!/^[a-zA-Z0-9_-]{6,128}$/.test(fileId)) {
+    const err = new Error('ID de archivo de Google Drive inválido.') as Error & { status?: number };
+    err.status = 400;
+    throw err;
+  }
+
+  const meta = await driveFetchJson<{
+    id: string;
+    name: string;
+    mimeType?: string;
+    size?: string;
+  }>(
+    `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(fileId)}?fields=id,name,mimeType,size&supportsAllDrives=true`,
+    params.accessToken,
+    8000
+  );
+
+  const sizeBytes = Number(meta.size || 0);
+  if (sizeBytes > 45 * 1024 * 1024) {
+    const err = new Error('El archivo supera 45 MB para vista previa embebida; ábrelo directo en Google Drive.') as Error & {
+      status?: number;
+    };
+    err.status = 413;
+    throw err;
+  }
+
+  const mime = String(meta.mimeType || '');
+  const esGoogleWorkspaceDoc = mime.startsWith('application/vnd.google-apps.');
+
+  const downloadUrl = esGoogleWorkspaceDoc
+    ? `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(fileId)}/export?mimeType=application/pdf`
+    : `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(fileId)}?alt=media&supportsAllDrives=true`;
+
+  const res = await fetch(downloadUrl, {
+    headers: { Authorization: `Bearer ${params.accessToken}` },
+    signal: AbortSignal.timeout(25000),
+  });
+
+  if (!res.ok) {
+    const body = await res.text().catch(() => '');
+    const err = new Error(diagnosticarErrorHttpDrive(res.status, body)) as Error & { status?: number };
+    err.status = res.status;
+    throw err;
+  }
+
+  const buf = Buffer.from(await res.arrayBuffer());
+  const contentType = esGoogleWorkspaceDoc
+    ? 'application/pdf'
+    : res.headers.get('content-type') || mime || 'application/pdf';
+  const fileName = esGoogleWorkspaceDoc && !meta.name.toLowerCase().endsWith('.pdf')
+    ? `${meta.name}.pdf`
+    : meta.name;
+
+  return { buffer: buf, contentType, fileName };
+}

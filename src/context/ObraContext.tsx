@@ -559,23 +559,119 @@ export const ObraProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
   );
 
   // Persist handlers & Elencos
-  const aplicarResultadoElencos = useCallback((elData: any) => {
-    if (!elData) return;
-    if (Number.isFinite(Number(elData.totalPlanificados)) && Number(elData.totalPlanificados) > 0) {
-      setTotalPlanificados(Math.round(Number(elData.totalPlanificados)));
-    }
-    if (elData.porFrente && typeof elData.porFrente === 'object') {
-      setPlanificadosPorFrente(elData.porFrente);
-    }
-    setElencosMeta({
-      fuente: String(elData.fuente || 'Google Drive Elencos'),
-      ultimaSincronizacion: elData.ultimaSincronizacion || new Date().toISOString(),
-      archivosAnalizados: Array.isArray(elData.archivosAnalizados)
-        ? elData.archivosAnalizados.length
-        : 0,
-      folderId: String(elData.folderId || DEFAULT_ELENCOS_FOLDER_ID),
-    });
-  }, []);
+  const aplicarResultadoElencos = useCallback(
+    (elData: any) => {
+      if (!elData) return;
+      if (Number.isFinite(Number(elData.totalPlanificados)) && Number(elData.totalPlanificados) > 0) {
+        setTotalPlanificados(Math.round(Number(elData.totalPlanificados)));
+      }
+      if (elData.porFrente && typeof elData.porFrente === 'object') {
+        setPlanificadosPorFrente(elData.porFrente);
+      }
+      setElencosMeta({
+        fuente: String(elData.fuente || 'Google Drive Elencos'),
+        ultimaSincronizacion: elData.ultimaSincronizacion || new Date().toISOString(),
+        archivosAnalizados: Array.isArray(elData.archivosAnalizados)
+          ? elData.archivosAnalizados.length
+          : 0,
+        folderId: String(elData.folderId || DEFAULT_ELENCOS_FOLDER_ID),
+      });
+
+      const detalles = Array.isArray(elData.detallesPlanos) ? elData.detallesPlanos : [];
+      if (detalles.length > 0) {
+        const mapDetalles = new Map<string, any>();
+        for (const d of detalles) {
+          const cod = String(d?.codigo || '').trim().toUpperCase();
+          if (!cod) continue;
+          mapDetalles.set(cod.replace(/[^A-Z0-9]/g, ''), d);
+        }
+
+        if (mapDetalles.size > 0) {
+          setPlanos(prev => {
+            const seenKeys = new Set<string>();
+            let huboCambios = false;
+
+            const actualizados = prev.map(p => {
+              const key = String(p.codigo || '').trim().toUpperCase().replace(/[^A-Z0-9]/g, '');
+              seenKeys.add(key);
+              const det = mapDetalles.get(key);
+              if (!det) return p;
+
+              const nextEstado = det.estado || p.estado;
+              const nextSelloApc =
+                typeof det.selloApc === 'boolean' ? det.selloApc : p.selloApc;
+              const nextUrlDrive = det.urlDrive || p.urlDrive;
+              const nextOs = det.ordenServicioCodigo || p.ordenServicioCodigo;
+              const nextObs = det.observacionesAprobacion || p.observacionesAprobacion;
+              const nextRev = det.revision || p.revision;
+              const nextDesc = det.descripcion || p.descripcion;
+              const nextDisc = det.disciplina || p.disciplina;
+              const nextFecha = det.fecha || p.fecha;
+
+              if (
+                nextEstado !== p.estado ||
+                nextSelloApc !== p.selloApc ||
+                nextUrlDrive !== p.urlDrive ||
+                nextOs !== p.ordenServicioCodigo ||
+                nextObs !== p.observacionesAprobacion ||
+                nextRev !== p.revision
+              ) {
+                huboCambios = true;
+              }
+
+              return {
+                ...p,
+                descripcion: nextDesc,
+                disciplina: nextDisc,
+                revision: nextRev,
+                estado: nextEstado,
+                selloApc: nextSelloApc,
+                ...(nextUrlDrive ? { urlDrive: nextUrlDrive } : {}),
+                ...(nextOs ? { ordenServicioCodigo: nextOs } : {}),
+                ...(nextObs ? { observacionesAprobacion: nextObs } : {}),
+                ...(nextFecha ? { fecha: nextFecha } : {}),
+              };
+            });
+
+            // Agregar planos nuevos detectados en Elencos que tengan descripción o estado/aprobación relevante
+            const nuevos: Plano[] = [];
+            for (const [key, det] of mapDetalles.entries()) {
+              if (seenKeys.has(key)) continue;
+              if (!det.estado && !det.descripcion && !det.urlDrive) continue;
+              huboCambios = true;
+              nuevos.push({
+                codigo: det.codigo,
+                descripcion: det.descripcion || `Documento técnico ${det.codigo}`,
+                disciplina: det.disciplina || 'Ingeniería',
+                revision: det.revision || '0',
+                proyecto: det.proyecto || 'LAT El Bracho - Villa Quinteros',
+                estado: det.estado || (det.selloApc ? 'Aprobado' : 'En Revisión'),
+                selloApc: Boolean(det.selloApc),
+                ...(det.urlDrive ? { urlDrive: det.urlDrive } : {}),
+                ...(det.ordenServicioCodigo ? { ordenServicioCodigo: det.ordenServicioCodigo } : {}),
+                ...(det.observacionesAprobacion
+                  ? { observacionesAprobacion: det.observacionesAprobacion }
+                  : {}),
+                ...(det.fecha ? { fecha: det.fecha } : {}),
+              });
+            }
+
+            if (!huboCambios) return prev;
+            const merged = [...actualizados, ...nuevos];
+            try {
+              localStorage.setItem('cache_planos_132kv', JSON.stringify(merged));
+            } catch {}
+            const sess = cloudSessionRef.current;
+            if (sess) {
+              syncPlanosCollectionToFirestore(sess, merged).catch(() => {});
+            }
+            return merged;
+          });
+        }
+      }
+    },
+    [cloudSessionRef]
+  );
 
   // Auto-sincronizar Elencos desde la carpeta oficial de Drive en cuanto exista un token de Drive activo
   const autoSyncedElencoSessionRef = useRef(false);

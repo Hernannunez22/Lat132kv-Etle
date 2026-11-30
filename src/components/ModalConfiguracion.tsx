@@ -676,20 +676,42 @@ export const ModalConfiguracion: React.FC = () => {
 
                     <details className="rounded-lg bg-slate-900/70 border border-slate-800 px-2.5 py-2 text-[10px] text-slate-400">
                       <summary className="cursor-pointer font-semibold text-slate-300 select-none">
-                        Configuración necesaria en Firebase (para correos no Gmail)
+                        Configuración en Google Cloud / Firebase si un colega ve Error 403 o usa correo no Gmail
                       </summary>
-                      <ol className="list-decimal pl-4 mt-1.5 space-y-1 leading-relaxed">
-                        <li>
-                          Abre Firebase Console → proyecto <code className="text-slate-200">gen-lang-client-0070217603</code> →{' '}
-                          <strong className="text-slate-200">Authentication → Sign-in method</strong>.
-                        </li>
-                        <li>
-                          Habilita el proveedor <strong className="text-slate-200">Correo electrónico/contraseña</strong> (Email/Password).
-                        </li>
-                        <li>
-                          Listo: cuando tus colegas entren con su correo corporativo y creen su clave, Firebase enviará automáticamente el correo de verificación a su casilla.
-                        </li>
-                      </ol>
+                      <div className="mt-1.5 space-y-2 leading-relaxed">
+                        <div>
+                          <p className="font-semibold text-amber-300">
+                            Si al entrar con Gmail sale «Error 403: access_denied / testers aprobados»:
+                          </p>
+                          <ol className="list-decimal pl-4 mt-1 space-y-1">
+                            <li>
+                              Abre{' '}
+                              <strong className="text-slate-200">Google Cloud Console</strong> → proyecto{' '}
+                              <code className="text-slate-200">gen-lang-client-0070217603</code> →{' '}
+                              <strong className="text-slate-200">Google Auth Platform / Pantalla de consentimiento OAuth → Público (Audience)</strong>.
+                            </li>
+                            <li>
+                              Si está en modo <strong className="text-slate-200">Prueba (Testing)</strong>, agrega el Gmail del colega en{' '}
+                              <strong className="text-slate-200">Usuarios de prueba (Test users)</strong>, o pulsa{' '}
+                              <strong className="text-slate-200">Publicar aplicación</strong> para permitir cualquier Gmail autorizado (el acceso básico ya no pide permisos restringidos de Drive al loguearse).
+                            </li>
+                          </ol>
+                        </div>
+                        <div>
+                          <p className="font-semibold text-sky-300">
+                            Para correos corporativos (o entrar con clave propia):
+                          </p>
+                          <ol className="list-decimal pl-4 mt-1 space-y-1">
+                            <li>
+                              Abre Firebase Console → proyecto <code className="text-slate-200">gen-lang-client-0070217603</code> →{' '}
+                              <strong className="text-slate-200">Authentication → Sign-in method</strong>.
+                            </li>
+                            <li>
+                              Habilita <strong className="text-slate-200">Correo electrónico/contraseña</strong> (Email/Password) para que tus colegas entren desde la pestaña <strong className="text-slate-200">Correo Corporativo</strong> sin depender del popup de Google.
+                            </li>
+                          </ol>
+                        </div>
+                      </div>
                     </details>
                   </div>
                 )}
@@ -971,7 +993,7 @@ export const ModalConfiguracion: React.FC = () => {
                 ) : (
                   <div className="space-y-2">
                     <p className="text-[10px] text-slate-400 leading-relaxed">
-                      Inicia sesión con tu cuenta Gmail o Google Workspace para sincronizar datos y conectar carpetas de Google Drive.
+                      Inicia sesión con tu cuenta Gmail o Google Workspace para sincronizar datos y chats en la nube (el acceso a Google Drive se conecta aparte abajo).
                     </p>
                     <button
                       type="button"
@@ -990,6 +1012,11 @@ export const ModalConfiguracion: React.FC = () => {
                       <Cloud className="w-4 h-4" />
                       <span>Conectar Google Sync Multi-Dispositivo</span>
                     </button>
+                    <p className="text-[10px] text-amber-200/80 leading-relaxed">
+                      Si Google muestra <strong>Error 403: access_denied (testers aprobados)</strong>, el administrador debe agregar tu Gmail en{' '}
+                      <strong>Google Cloud → Pantalla de consentimiento OAuth → Usuarios de prueba</strong> o publicar la app; o bien puedes usar la pestaña{' '}
+                      <strong>Correo Corporativo → Crear cuenta</strong> si está habilitada.
+                    </p>
                   </div>
                 )}
               </div>
