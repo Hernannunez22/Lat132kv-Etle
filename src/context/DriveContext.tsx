@@ -11,14 +11,18 @@ import { DriveConnectionState } from '../types';
 import { apiFetch, readJsonResponse, tryReadJsonResponse } from '../utils/apiClient';
 import {
   DEFAULT_DRIVE_ROOT_FOLDER_ID,
+  clearDriveExpiredNotice,
   clearGoogleDriveAccessToken,
   extraerDriveFolderId,
   getGoogleDriveAccessToken,
   getGoogleDriveTokenInfo,
   markDriveConsentNeeded,
   runWithDriveToken,
+  setDriveExpiredNotice,
   signInWithGoogleDrive,
+  subscribeDriveExpiredNotice,
   subscribeDriveToken,
+  trySilentGoogleDriveRefresh,
 } from '../utils/googleAuth';
 import { syncWorkspaceSettingsFields } from '../utils/firestoreSync';
 import { useAuth } from './AuthContext';
@@ -29,6 +33,9 @@ export interface DriveContextType {
   setDriveDocsCount: React.Dispatch<React.SetStateAction<number>>;
   hasDriveToken: boolean;
   setHasDriveToken: React.Dispatch<React.SetStateAction<boolean>>;
+  driveTokenExpiredNotice: string | null;
+  dismissDriveTokenExpiredNotice: () => void;
+  intentarRenovarDriveSilencioso: () => Promise<boolean>;
   driveFolderId: string;
   setDriveFolderId: (val: string) => void;
   setDriveFolderIdState: React.Dispatch<React.SetStateAction<string>>;
@@ -60,6 +67,7 @@ export const DriveProvider: React.FC<{ children: ReactNode }> = ({ children }) =
 
   const [driveDocsCount, setDriveDocsCount] = useState<number>(0);
   const [hasDriveToken, setHasDriveToken] = useState<boolean>(() => Boolean(getGoogleDriveAccessToken()));
+  const [driveTokenExpiredNotice, setDriveTokenExpiredNotice] = useState<string | null>(null);
   const [driveFolderId, setDriveFolderIdState] = useState<string>(
     () => localStorage.getItem('drive_folder_notas_libro_132kv') || DEFAULT_DRIVE_ROOT_FOLDER_ID
   );
@@ -175,6 +183,9 @@ export const DriveProvider: React.FC<{ children: ReactNode }> = ({ children }) =
         if (res.status === 401) {
           clearGoogleDriveAccessToken();
           setHasDriveToken(false);
+          setDriveExpiredNotice(
+            'El permiso temporal de Google Drive venció, pero tu sesión sigue activa. Haz clic en «Renovar Drive» cuando necesites consultar archivos.'
+          );
           const nextState: DriveConnectionState = {
             connected: false,
             verificando: false,
@@ -298,6 +309,27 @@ export const DriveProvider: React.FC<{ children: ReactNode }> = ({ children }) =
     return () => clearInterval(timer);
   }, [hasDriveToken]);
 
+  useEffect(() => {
+    return subscribeDriveExpiredNotice(notice => {
+      setDriveTokenExpiredNotice(notice);
+    });
+  }, []);
+
+  const dismissDriveTokenExpiredNotice = useCallback(() => {
+    clearDriveExpiredNotice();
+  }, []);
+
+  const intentarRenovarDriveSilencioso = useCallback(async (): Promise<boolean> => {
+    const token = await trySilentGoogleDriveRefresh();
+    const ok = Boolean(token);
+    setHasDriveToken(ok);
+    if (token) {
+      clearDriveExpiredNotice();
+      await verificarConexionDriveLive(driveFolderId, token);
+    }
+    return ok;
+  }, [driveFolderId, verificarConexionDriveLive]);
+
   const conectarGoogleDriveChat = useCallback(
     async (options?: { forceConsent?: boolean }): Promise<boolean> => {
       const res = await signInWithGoogleDrive({
@@ -312,6 +344,7 @@ export const DriveProvider: React.FC<{ children: ReactNode }> = ({ children }) =
           'No se recibió el permiso de lectura de Google Drive. Asegúrate de marcar la casilla de Google Drive en la ventana de Google.'
         );
       }
+      clearDriveExpiredNotice();
       const diag = await verificarConexionDriveLive(driveFolderId, tok);
       if (diag && !diag.permisoLecturaDrive) {
         markDriveConsentNeeded(true);
@@ -327,6 +360,7 @@ export const DriveProvider: React.FC<{ children: ReactNode }> = ({ children }) =
 
   const desconectarGoogleDrive = useCallback(async () => {
     markDriveConsentNeeded(false);
+    clearDriveExpiredNotice();
     clearGoogleDriveAccessToken();
     setHasDriveToken(false);
     setDriveConnectionState(prev => ({
@@ -386,6 +420,9 @@ export const DriveProvider: React.FC<{ children: ReactNode }> = ({ children }) =
       setDriveDocsCount,
       hasDriveToken,
       setHasDriveToken,
+      driveTokenExpiredNotice,
+      dismissDriveTokenExpiredNotice,
+      intentarRenovarDriveSilencioso,
       driveFolderId,
       setDriveFolderId,
       setDriveFolderIdState,
@@ -401,6 +438,9 @@ export const DriveProvider: React.FC<{ children: ReactNode }> = ({ children }) =
     [
       driveDocsCount,
       hasDriveToken,
+      driveTokenExpiredNotice,
+      dismissDriveTokenExpiredNotice,
+      intentarRenovarDriveSilencioso,
       driveFolderId,
       setDriveFolderId,
       driveConnectionState,

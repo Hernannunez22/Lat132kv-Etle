@@ -2,19 +2,34 @@ import React, {
   createContext,
   useContext,
   useState,
+  useEffect,
+  useRef,
   useCallback,
   useMemo,
   ReactNode,
 } from 'react';
 import {
   MensajeChat,
+  ChatThread,
   PrecisionNivelId,
   GeminiPrecisionState,
   GeminiPrecisionMeta,
 } from '../types';
 import { buscarYExtraerDePliegosReales } from '../data/pliegosContractuales';
 import { apiFetch, tryReadJsonResponse } from '../utils/apiClient';
-import { extraerDriveFolderId, getGoogleDriveAccessToken } from '../utils/googleAuth';
+import {
+  extraerDriveFolderId,
+  getGoogleDriveAccessToken,
+  setDriveExpiredNotice,
+} from '../utils/googleAuth';
+import {
+  createChatThreadDoc,
+  deleteChatThreadCascade,
+  renameChatThreadDoc,
+  saveChatMessageToThread,
+  subscribeChatThreadMessages,
+  subscribeChatThreads,
+} from '../utils/firestoreSync';
 import { useAuth } from './AuthContext';
 import { useDrive } from './DriveContext';
 import { usePliegos } from './PliegosContext';
@@ -23,14 +38,50 @@ import { useMinutas } from './MinutasContext';
 
 export interface ChatContextType {
   chatMessages: MensajeChat[];
+  threads: ChatThread[];
+  activeThreadId: string | null;
+  isLoadingThreads: boolean;
+  isLoadingMessages: boolean;
+  subscribeToThreads: (uidOverride?: string) => () => void;
+  createThread: (title?: string) => Promise<string | null>;
+  selectThread: (threadId: string) => Promise<void>;
+  renameThread: (threadId: string, title: string) => Promise<void>;
+  deleteThread: (threadId: string) => Promise<void>;
   sendChatMessage: (texto: string, precisionOverride?: PrecisionNivelId) => Promise<void>;
   clearChat: () => void;
 }
 
 const ChatContext = createContext<ChatContextType | undefined>(undefined);
 
+function buildWelcomeMessage(): MensajeChat {
+  return {
+    id: 'init-1',
+    texto:
+      '⚡ **Asistente Integral de Ingeniería Eléctrica 132 kV, Documentos de Obra y Auditoría**\n\n' +
+      'Puedes consultarme cualquier tema técnico o documental:\n' +
+      '- **Memorias Descriptivas, Estudios de Suelos y Docs de Drive:** conecta Google Drive con **"Docs Drive"** para buscar y leer archivos reales de cualquier carpeta (ej. `ET-LE-OC-MD-*`).\n' +
+      '- **Libro de Comunicaciones / Notas de Libro:** lee NP, OS y NS diferenciando **Actores (UTE, TRANSNOA, Inspección)** para detectar discrepancias y contestaciones.\n' +
+      '- **Pliegos, Planos PDF y Cálculos / Normativa:** contrasta cláusulas, hitos, interferencias o responde consultas técnicas abiertas (AEA, CIRSOC, IRAM, IEC).',
+    esUsuario: false,
+    fecha: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
+  };
+}
+
+function buildProvisionalTitle(msg: string): string {
+  const words = msg
+    .replace(/[\r\n]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .split(' ')
+    .filter(Boolean)
+    .slice(0, 5);
+  const joined = words.join(' ').slice(0, 80).trim();
+  if (!joined) return 'Nuevo chat';
+  return joined.charAt(0).toUpperCase() + joined.slice(1);
+}
+
 export const ChatProvider: React.FC<{ children: ReactNode }> = ({ children }) => {
-  const { precisionNivel, puedeUsarModelosPagos, setGeminiPrecisionState } = useAuth();
+  const { firebaseUid, precisionNivel, puedeUsarModelosPagos, setGeminiPrecisionState } = useAuth();
   const { driveFolderId, setHasDriveToken, setDriveDocsCount } = useDrive();
   const {
     pliegosReales,
@@ -51,19 +102,260 @@ export const ChatProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
   } = useObra();
   const { minutas, compromisosMinutas, notasPedido } = useMinutas();
 
-  const [chatMessages, setChatMessages] = useState<MensajeChat[]>([
-    {
-      id: 'init-1',
-      texto:
-        '⚡ **Asistente Integral de Ingeniería Eléctrica 132 kV, Documentos de Obra y Auditoría**\n\n' +
-        'Puedes consultarme cualquier tema técnico o documental:\n' +
-        '- **Memorias Descriptivas, Estudios de Suelos y Docs de Drive:** conecta Google Drive con **"Docs Drive"** para buscar y leer archivos reales de cualquier carpeta (ej. `ET-LE-OC-MD-*`).\n' +
-        '- **Libro de Comunicaciones / Notas de Libro:** lee NP, OS y NS diferenciando **Actores (UTE, TRANSNOA, Inspección)** para detectar discrepancias y contestaciones.\n' +
-        '- **Pliegos, Planos PDF y Cálculos / Normativa:** contrasta cláusulas, hitos, interferencias o responde consultas técnicas abiertas (AEA, CIRSOC, IRAM, IEC).',
-      esUsuario: false,
-      fecha: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
+  const [chatMessages, setChatMessages] = useState<MensajeChat[]>(() => [buildWelcomeMessage()]);
+  const [threads, setThreads] = useState<ChatThread[]>([]);
+  const [activeThreadId, setActiveThreadId] = useState<string | null>(null);
+  const [isLoadingThreads, setIsLoadingThreads] = useState<boolean>(false);
+  const [isLoadingMessages, setIsLoadingMessages] = useState<boolean>(false);
+
+  const activeThreadIdRef = useRef<string | null>(null);
+  const initialSelectionDoneForUidRef = useRef<string | null>(null);
+  const streamingMsgRef = useRef<{ threadId: string; userMsg?: MensajeChat; aiMsg: MensajeChat } | null>(null);
+  const manuallyRenamedThreadsRef = useRef<Set<string>>(new Set());
+
+  useEffect(() => {
+    activeThreadIdRef.current = activeThreadId;
+    if (firebaseUid && activeThreadId) {
+      try {
+        localStorage.setItem(`last_active_chat_thread_${firebaseUid}`, activeThreadId);
+      } catch {}
+    }
+  }, [activeThreadId, firebaseUid]);
+
+  const subscribeToThreads = useCallback(
+    (uidOverride?: string): (() => void) => {
+      const targetUid = uidOverride || firebaseUid;
+      if (!targetUid) {
+        setThreads([]);
+        setIsLoadingThreads(false);
+        return () => {};
+      }
+
+      setIsLoadingThreads(true);
+      return subscribeChatThreads(
+        targetUid,
+        lista => {
+          setThreads(lista);
+          setIsLoadingThreads(false);
+
+          const currentId = activeThreadIdRef.current;
+          const currentStillExists = currentId ? lista.some(t => t.id === currentId) : false;
+
+          if (initialSelectionDoneForUidRef.current !== targetUid) {
+            initialSelectionDoneForUidRef.current = targetUid;
+            let savedId: string | null = null;
+            try {
+              savedId = localStorage.getItem(`last_active_chat_thread_${targetUid}`);
+            } catch {}
+
+            if (savedId && lista.some(t => t.id === savedId)) {
+              activeThreadIdRef.current = savedId;
+              setActiveThreadId(savedId);
+            } else if (lista.length > 0) {
+              activeThreadIdRef.current = lista[0].id;
+              setActiveThreadId(lista[0].id);
+            } else {
+              activeThreadIdRef.current = null;
+              setActiveThreadId(null);
+              setChatMessages([buildWelcomeMessage()]);
+            }
+          } else if (currentId && !currentStillExists) {
+            const nextId = lista[0]?.id || null;
+            activeThreadIdRef.current = nextId;
+            setActiveThreadId(nextId);
+            if (!nextId) {
+              setChatMessages([buildWelcomeMessage()]);
+            }
+          }
+        },
+        err => {
+          console.warn('[ChatThreads] Error suscribiendo hilos:', err);
+          setIsLoadingThreads(false);
+        }
+      );
     },
-  ]);
+    [firebaseUid]
+  );
+
+  // Suscripción automática a hilos cuando Firebase Auth está autenticado
+  useEffect(() => {
+    if (!firebaseUid) {
+      initialSelectionDoneForUidRef.current = null;
+      activeThreadIdRef.current = null;
+      setThreads([]);
+      setActiveThreadId(null);
+      setIsLoadingThreads(false);
+      setIsLoadingMessages(false);
+      setChatMessages([buildWelcomeMessage()]);
+      return;
+    }
+
+    const unsub = subscribeToThreads(firebaseUid);
+    return () => {
+      unsub();
+    };
+  }, [firebaseUid, subscribeToThreads]);
+
+  // Suscripción en tiempo real a los mensajes del hilo activo
+  useEffect(() => {
+    if (!firebaseUid || !activeThreadId) {
+      setIsLoadingMessages(false);
+      return;
+    }
+
+    setIsLoadingMessages(true);
+    const currentThreadId = activeThreadId;
+    const unsubMsgs = subscribeChatThreadMessages(
+      firebaseUid,
+      currentThreadId,
+      remoteMsgs => {
+        setIsLoadingMessages(false);
+        if (activeThreadIdRef.current !== currentThreadId) return;
+
+        const inFlight =
+          streamingMsgRef.current && streamingMsgRef.current.threadId === currentThreadId
+            ? streamingMsgRef.current
+            : null;
+
+        if (remoteMsgs.length === 0 && !inFlight) {
+          setChatMessages([buildWelcomeMessage()]);
+          return;
+        }
+
+        const merged: MensajeChat[] = [...remoteMsgs];
+        if (inFlight) {
+          if (inFlight.userMsg && !merged.some(m => m.id === inFlight.userMsg!.id)) {
+            merged.push(inFlight.userMsg);
+          }
+          if (!merged.some(m => m.id === inFlight.aiMsg.id)) {
+            merged.push(inFlight.aiMsg);
+          }
+        }
+        setChatMessages(merged);
+      },
+      err => {
+        console.warn('[ChatThreads] Error cargando mensajes del hilo:', err);
+        setIsLoadingMessages(false);
+      }
+    );
+
+    return () => {
+      unsubMsgs();
+    };
+  }, [firebaseUid, activeThreadId]);
+
+  const createThread = useCallback(
+    async (title?: string): Promise<string | null> => {
+      const cleanTitle = (title || '').trim() || 'Nuevo chat';
+      const currentId = activeThreadIdRef.current;
+
+      // Si ya estamos en un hilo vacío "Nuevo chat" sin mensajes de usuario y no se especificó un título nuevo, reutilizarlo
+      if (
+        !title &&
+        firebaseUid &&
+        currentId &&
+        chatMessages.filter(m => m.esUsuario).length === 0 &&
+        threads.some(t => t.id === currentId && t.messageCount === 0)
+      ) {
+        setChatMessages([buildWelcomeMessage()]);
+        return currentId;
+      }
+
+      setChatMessages([buildWelcomeMessage()]);
+
+      if (!firebaseUid) {
+        activeThreadIdRef.current = null;
+        setActiveThreadId(null);
+        return null;
+      }
+
+      const newId = await createChatThreadDoc({
+        uid: firebaseUid,
+        title: cleanTitle,
+        titleGenerated: Boolean(title?.trim()),
+      });
+      activeThreadIdRef.current = newId;
+      setActiveThreadId(newId);
+      return newId;
+    },
+    [firebaseUid, chatMessages, threads]
+  );
+
+  const selectThread = useCallback(
+    async (threadId: string): Promise<void> => {
+      if (!threadId || activeThreadIdRef.current === threadId) return;
+      activeThreadIdRef.current = threadId;
+      setActiveThreadId(threadId);
+      setIsLoadingMessages(true);
+    },
+    []
+  );
+
+  const renameThread = useCallback(
+    async (threadId: string, title: string): Promise<void> => {
+      const clean = title.trim();
+      if (!clean || !firebaseUid) return;
+      manuallyRenamedThreadsRef.current.add(threadId);
+      setThreads(prev =>
+        prev.map(t => (t.id === threadId ? { ...t, title: clean, titleGenerated: true } : t))
+      );
+      await renameChatThreadDoc({
+        uid: firebaseUid,
+        threadId,
+        title: clean,
+        titleGenerated: true,
+      });
+    },
+    [firebaseUid]
+  );
+
+  const deleteThread = useCallback(
+    async (threadId: string): Promise<void> => {
+      if (!firebaseUid || !threadId) return;
+      const remaining = threads.filter(t => t.id !== threadId);
+      setThreads(remaining);
+
+      if (activeThreadIdRef.current === threadId) {
+        const nextId = remaining[0]?.id || null;
+        activeThreadIdRef.current = nextId;
+        setActiveThreadId(nextId);
+        if (!nextId) {
+          setChatMessages([buildWelcomeMessage()]);
+          try {
+            localStorage.removeItem(`last_active_chat_thread_${firebaseUid}`);
+          } catch {}
+        }
+      }
+
+      await deleteChatThreadCascade(firebaseUid, threadId);
+    },
+    [firebaseUid, threads]
+  );
+
+  const generarTituloAutomaticoHilo = useCallback(
+    async (uid: string, threadId: string, primerMensaje: string) => {
+      try {
+        const res = await apiFetch('/api/gemini/chat-title', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ mensaje: primerMensaje.slice(0, 1200) }),
+        });
+        const data = await tryReadJsonResponse<{ exito?: boolean; title?: string }>(res);
+        const tituloGenerado = typeof data?.title === 'string' ? data.title.trim() : '';
+        if (!tituloGenerado || manuallyRenamedThreadsRef.current.has(threadId)) return;
+
+        await renameChatThreadDoc({
+          uid,
+          threadId,
+          title: tituloGenerado,
+          titleGenerated: true,
+        });
+      } catch {
+        // Mantener título provisional si falla la llamada de titulado
+      }
+    },
+    []
+  );
 
   const construirContextoObra = useCallback(
     (consulta?: string) => {
@@ -192,6 +484,7 @@ export const ChatProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
       pliegoIds: string[],
       contextoObra: Record<string, any>,
       idAi: string,
+      targetThreadId: string | null,
       driveAccessToken?: string,
       driveFolderIdParam?: string,
       precisionOverride?: PrecisionNivelId
@@ -200,6 +493,7 @@ export const ChatProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
       needsSync?: boolean;
       limitReached?: boolean;
       errorMsg?: string;
+      finalText?: string;
       precisionMeta?: GeminiPrecisionMeta;
     }> => {
       const res = await apiFetch('/api/chat/stream', {
@@ -235,6 +529,18 @@ export const ChatProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
       let streamErr = '';
       let streamPrecisionMeta: GeminiPrecisionMeta | undefined;
 
+      const updateAiUi = (updater: (m: MensajeChat) => MensajeChat) => {
+        if (streamingMsgRef.current && streamingMsgRef.current.aiMsg.id === idAi) {
+          streamingMsgRef.current = {
+            ...streamingMsgRef.current,
+            aiMsg: updater(streamingMsgRef.current.aiMsg),
+          };
+        }
+        if (!targetThreadId || activeThreadIdRef.current === targetThreadId) {
+          setChatMessages(prev => prev.map(m => (m.id === idAi ? updater(m) : m)));
+        }
+      };
+
       while (true) {
         const { value, done } = await reader.read();
         if (done) break;
@@ -256,29 +562,27 @@ export const ChatProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
             if (typeof payload.driveDocsTotal === 'number') {
               setDriveDocsCount(payload.driveDocsTotal);
             }
+            if (payload.driveTokenExpired) {
+              setHasDriveToken(false);
+              setDriveExpiredNotice(
+                'El permiso temporal de Google Drive venció, pero tu sesión sigue activa. Renueva Drive si necesitas buscar archivos en línea.'
+              );
+            }
             if (payload.estadoPrecision) {
               setGeminiPrecisionState(payload.estadoPrecision as GeminiPrecisionState);
             }
             if (payload.precisionMeta) {
               streamPrecisionMeta = payload.precisionMeta as GeminiPrecisionMeta;
-              setChatMessages(prev =>
-                prev.map(m => (m.id === idAi ? { ...m, precisionMeta: streamPrecisionMeta } : m))
-              );
+              updateAiUi(m => ({ ...m, precisionMeta: streamPrecisionMeta }));
             }
             if (payload.chunk) {
               acumulado += payload.chunk;
               const textoActual = acumulado;
-              setChatMessages(prev =>
-                prev.map(m =>
-                  m.id === idAi
-                    ? {
-                        ...m,
-                        texto: textoActual,
-                        ...(streamPrecisionMeta ? { precisionMeta: streamPrecisionMeta } : {}),
-                      }
-                    : m
-                )
-              );
+              updateAiUi(m => ({
+                ...m,
+                texto: textoActual,
+                ...(streamPrecisionMeta ? { precisionMeta: streamPrecisionMeta } : {}),
+              }));
             }
             if (payload.error && !acumulado) {
               streamErr = String(payload.error);
@@ -295,11 +599,12 @@ export const ChatProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
       if (needsSync) return { ok: false, needsSync: true };
       return {
         ok: acumulado.trim().length > 0,
+        finalText: acumulado,
         precisionMeta: streamPrecisionMeta,
         errorMsg: streamErr || (!acumulado.trim() ? 'Stream vacío del servidor' : undefined),
       };
     },
-    [puedeUsarModelosPagos, precisionNivel, setDriveDocsCount, setGeminiPrecisionState]
+    [puedeUsarModelosPagos, precisionNivel, setDriveDocsCount, setGeminiPrecisionState, setHasDriveToken]
   );
 
   const construirRespaldoLocalMultifuente = useCallback(
@@ -427,6 +732,8 @@ export const ChatProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
         .filter(m => m.id !== 'init-1' && m.id !== 'init-reset' && m.texto.trim().length > 0)
         .slice(-14);
 
+      const esPrimerMensaje = !chatMessages.some(m => m.esUsuario);
+
       const historialMensajes: Array<{ rol: 'usuario' | 'asistente'; texto: string }> =
         mensajesPrevios.map(m => ({
           rol: m.esUsuario ? 'usuario' : 'asistente',
@@ -442,33 +749,99 @@ export const ChatProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
       setHasDriveToken(Boolean(driveAccessToken));
       const driveFolderResuelto = extraerDriveFolderId(driveFolderId);
 
+      const nowMs = Date.now();
+      const horaStr = new Date(nowMs).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
       const userMsg: MensajeChat = {
-        id: 'usr-' + Date.now(),
+        id: `usr-${nowMs}`,
         texto: msg,
         esUsuario: true,
-        fecha: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
+        fecha: horaStr,
         adjuntosNombres: chatAdjuntos.length > 0 ? chatAdjuntos.map(a => a.nombre) : undefined,
+        createdAtMs: nowMs,
       };
 
-      setChatMessages(prev => [...prev, userMsg]);
-
-      const idAi = 'ai-' + Date.now();
+      const idAi = `ai-${nowMs + 1}`;
       const loadingAi: MensajeChat = {
         id: idAi,
         texto: driveAccessToken
           ? 'Analizando tu consulta y revisando Google Drive, Pliegos y Libro de Notas...'
           : 'Analizando tu consulta, Pliegos, Notas de Libro e ingeniería de obra...',
         esUsuario: false,
-        fecha: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
+        fecha: horaStr,
+        createdAtMs: nowMs + 1,
       };
-      setChatMessages(prev => [...prev, loadingAi]);
+
+      let targetThreadId = activeThreadIdRef.current;
+
+      // Mostrar inmediatamente en la UI
+      setChatMessages(prev => [...prev, userMsg, loadingAi]);
+
+      // Si hay sesión Firebase verificada, asegurar que existe el hilo en Firestore y guardar mensaje del usuario
+      if (firebaseUid) {
+        try {
+          if (!targetThreadId) {
+            targetThreadId = await createChatThreadDoc({
+              uid: firebaseUid,
+              title: buildProvisionalTitle(msg),
+              titleGenerated: false,
+            });
+            activeThreadIdRef.current = targetThreadId;
+            setActiveThreadId(targetThreadId);
+          }
+
+          streamingMsgRef.current = {
+            threadId: targetThreadId,
+            userMsg,
+            aiMsg: loadingAi,
+          };
+
+          await saveChatMessageToThread({
+            uid: firebaseUid,
+            threadId: targetThreadId,
+            message: userMsg,
+          });
+
+          if (esPrimerMensaje) {
+            void generarTituloAutomaticoHilo(firebaseUid, targetThreadId, msg);
+          }
+        } catch (errThread) {
+          console.warn('[ChatThreads] No se pudo persistir el inicio del hilo en Firestore:', errThread);
+        }
+      }
+
+      const persistirRespuestaFinal = async (
+        textoFinal: string,
+        meta?: GeminiPrecisionMeta
+      ) => {
+        const finalAiMsg: MensajeChat = {
+          ...loadingAi,
+          texto: textoFinal,
+          ...(meta ? { precisionMeta: meta } : {}),
+        };
+        if (!targetThreadId || activeThreadIdRef.current === targetThreadId) {
+          setChatMessages(prev => prev.map(m => (m.id === idAi ? finalAiMsg : m)));
+        }
+        if (streamingMsgRef.current?.aiMsg.id === idAi) {
+          streamingMsgRef.current = null;
+        }
+        if (firebaseUid && targetThreadId) {
+          try {
+            await saveChatMessageToThread({
+              uid: firebaseUid,
+              threadId: targetThreadId,
+              message: finalAiMsg,
+            });
+          } catch (errSave) {
+            console.warn('[ChatThreads] Error guardando respuesta IA en Firestore:', errSave);
+          }
+        }
+      };
 
       const pliegoIds = pliegosReales.map(p => p.id);
       const contextoObra = construirContextoObra(msg);
       let ultimoErrorApi = '';
 
       try {
-        // Hidratar Notas de Libro en segundo plano si aún no se sincronizó esta firma (sin bloquear el envío si falla)
         if (notasLibro.length > 0) {
           void hidratarNotasLibroEnServidorLocal(notasLibro);
         }
@@ -479,21 +852,24 @@ export const ChatProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
           pliegoIds,
           contextoObra,
           idAi,
+          targetThreadId,
           driveAccessToken,
           driveFolderResuelto,
           nivelActivo
         );
         if (streamRes.limitReached) {
           const msgLimite = `> ⚠️ **Límite diario de uso/costo alcanzado:** ${streamRes.errorMsg || 'Se alcanzó el límite configurado para este modelo.'}\n\nPuedes cambiar al nivel **Económico · Rápido** en el selector superior del chat o ampliar/reiniciar los límites diarios en **Límites y costos**.`;
-          setChatMessages(prev => prev.map(m => (m.id === idAi ? { ...m, texto: msgLimite } : m)));
+          await persistirRespuestaFinal(msgLimite);
           return;
         }
         if (streamRes.needsSync) {
-          setChatMessages(prev =>
-            prev.map(m =>
-              m.id === idAi ? { ...m, texto: 'Sincronizando índice de pliegos y notas...' } : m
-            )
-          );
+          if (!targetThreadId || activeThreadIdRef.current === targetThreadId) {
+            setChatMessages(prev =>
+              prev.map(m =>
+                m.id === idAi ? { ...m, texto: 'Sincronizando índice de pliegos y notas...' } : m
+              )
+            );
+          }
           for (const p of pliegosReales) {
             if (p.contenidoTexto) {
               await hidratarPliegoEnServidorLocal(p);
@@ -507,6 +883,7 @@ export const ChatProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
             pliegoIds,
             contextoObra,
             idAi,
+            targetThreadId,
             driveAccessToken,
             driveFolderResuelto,
             nivelActivo
@@ -514,10 +891,13 @@ export const ChatProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
         }
         if (streamRes.limitReached) {
           const msgLimite = `> ⚠️ **Límite diario de uso/costo alcanzado:** ${streamRes.errorMsg || 'Se alcanzó el límite configurado para este modelo.'}\n\nPuedes cambiar al nivel **Económico · Rápido** en el selector superior del chat o ampliar/reiniciar los límites diarios en **Límites y costos**.`;
-          setChatMessages(prev => prev.map(m => (m.id === idAi ? { ...m, texto: msgLimite } : m)));
+          await persistirRespuestaFinal(msgLimite);
           return;
         }
-        if (streamRes.ok) return;
+        if (streamRes.ok && streamRes.finalText) {
+          await persistirRespuestaFinal(streamRes.finalText, streamRes.precisionMeta);
+          return;
+        }
         if (streamRes.errorMsg) ultimoErrorApi = streamRes.errorMsg;
       } catch (errStream: any) {
         ultimoErrorApi = errStream?.message || 'Error en stream';
@@ -552,20 +932,13 @@ export const ChatProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
               ? 'Puedes cambiar al nivel **Gratuito · $0** o **Económico · Rápido** en el selector superior del chat o ampliar/reiniciar los límites diarios en **Límites y costos**.'
               : 'Puedes ajustar el tope a 0 (sin límite) o reiniciar el contador hoy en **Límites y costos**.'
           }`;
-          setChatMessages(prev => prev.map(m => (m.id === idAi ? { ...m, texto: msgLimite } : m)));
+          await persistirRespuestaFinal(msgLimite);
           return;
         }
         if (res.ok && data && data.exito && data.respuesta) {
-          setChatMessages(prev =>
-            prev.map(m =>
-              m.id === idAi
-                ? {
-                    ...m,
-                    texto: data.respuesta,
-                    precisionMeta: data.precisionMeta as GeminiPrecisionMeta | undefined,
-                  }
-                : m
-            )
+          await persistirRespuestaFinal(
+            data.respuesta,
+            data.precisionMeta as GeminiPrecisionMeta | undefined
           );
           return;
         }
@@ -576,9 +949,10 @@ export const ChatProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
       }
 
       const respaldo = construirRespaldoLocalMultifuente(msg, ultimoErrorApi);
-      setChatMessages(prev => prev.map(m => (m.id === idAi ? { ...m, texto: respaldo } : m)));
+      await persistirRespuestaFinal(respaldo);
     },
     [
+      firebaseUid,
       puedeUsarModelosPagos,
       precisionNivel,
       chatMessages,
@@ -595,10 +969,15 @@ export const ChatProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
       setDriveDocsCount,
       setGeminiPrecisionState,
       construirRespaldoLocalMultifuente,
+      generarTituloAutomaticoHilo,
     ]
   );
 
   const clearChat = useCallback(() => {
+    if (firebaseUid) {
+      void createThread();
+      return;
+    }
     setChatMessages([
       {
         id: 'init-reset',
@@ -613,6 +992,8 @@ export const ChatProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
       },
     ]);
   }, [
+    firebaseUid,
+    createThread,
     notasLibro.length,
     pliegosReales.length,
     planoCompararA,
@@ -625,10 +1006,32 @@ export const ChatProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
   const value = useMemo<ChatContextType>(
     () => ({
       chatMessages,
+      threads,
+      activeThreadId,
+      isLoadingThreads,
+      isLoadingMessages,
+      subscribeToThreads,
+      createThread,
+      selectThread,
+      renameThread,
+      deleteThread,
       sendChatMessage,
       clearChat,
     }),
-    [chatMessages, sendChatMessage, clearChat]
+    [
+      chatMessages,
+      threads,
+      activeThreadId,
+      isLoadingThreads,
+      isLoadingMessages,
+      subscribeToThreads,
+      createThread,
+      selectThread,
+      renameThread,
+      deleteThread,
+      sendChatMessage,
+      clearChat,
+    ]
   );
 
   return <ChatContext.Provider value={value}>{children}</ChatContext.Provider>;

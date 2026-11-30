@@ -1,4 +1,5 @@
-import React, { useMemo, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { HardDrive, WifiOff } from 'lucide-react';
 import { useApp } from '../context/AppContext';
 import { EstadoCompromiso, MinutaReunion, NotaPedidoIngenieria } from '../types';
 import {
@@ -6,6 +7,18 @@ import {
   extraerDriveFolderId,
   getGoogleDriveAccessToken,
 } from '../utils/googleAuth';
+import {
+  clearTextMinutaDraft,
+  deletePendingBlobIDB,
+  getPendingBlobIDB,
+  hasSignificantTextDraft,
+  loadAudioMinutaDraft,
+  hasSignificantAudioDraft,
+  loadTextMinutaDraft,
+  PENDING_FILE_BLOB_ID,
+  savePendingBlobIDB,
+  saveTextMinutaDraft,
+} from '../utils/minutaDraftStorage';
 import {
   esIncumplidoOVencido,
   FiltroEstado,
@@ -16,7 +29,7 @@ import {
 import { useAudioMinutaRecorder } from './minutas/useAudioMinutaRecorder';
 import { MinutasHeaderToolbar } from './minutas/MinutasHeaderToolbar';
 import { AudioMinutaStudio } from './minutas/AudioMinutaStudio';
-import { MinutaUploadForm } from './minutas/MinutaUploadForm';
+import { MinutaUploadForm, PendingMinutaFileBackup } from './minutas/MinutaUploadForm';
 import { CompromisoCreateForm } from './minutas/CompromisoCreateForm';
 import { MinutasFilterBar } from './minutas/MinutasFilterBar';
 import { CompromisosList } from './minutas/CompromisosList';
@@ -31,6 +44,7 @@ export const MinutasTab: React.FC = () => {
     sincronizarMinutasDrive,
     subirMinutaArchivo,
     transcribirAudioMinuta,
+    reanudarTranscripcionAudio,
     registrarMinutaTexto,
     eliminarMinuta,
     agregarCompromisoMinuta,
@@ -48,6 +62,22 @@ export const MinutasTab: React.FC = () => {
   } = useApp();
 
   const hoyIso = new Date().toISOString().split('T')[0];
+  const initialTextDraftRef = useRef(loadTextMinutaDraft());
+  const initialAudioDraftRef = useRef(loadAudioMinutaDraft());
+
+  const [isOnline, setIsOnline] = useState<boolean>(() =>
+    typeof navigator === 'undefined' ? true : navigator.onLine
+  );
+  useEffect(() => {
+    const onOnline = () => setIsOnline(true);
+    const onOffline = () => setIsOnline(false);
+    window.addEventListener('online', onOnline);
+    window.addEventListener('offline', onOffline);
+    return () => {
+      window.removeEventListener('online', onOnline);
+      window.removeEventListener('offline', onOffline);
+    };
+  }, []);
 
   const [subVista, setSubVista] = useState<SubVistaMinutas>('compromisos');
   const [busqueda, setBusqueda] = useState('');
@@ -61,9 +91,14 @@ export const MinutasTab: React.FC = () => {
   const [sincronizandoDrive, setSincronizandoDrive] = useState<boolean>(false);
   const [ultimoScanDrive, setUltimoScanDrive] = useState<UltimoScanDriveInfo | null>(null);
 
-  // Paneles de alta
-  const [mostrarAltaMinuta, setMostrarAltaMinuta] = useState(false);
-  const [mostrarAudioMinuta, setMostrarAudioMinuta] = useState(false);
+  // Paneles de alta (abrir automáticamente si hay borrador recuperado sin subir)
+  const [mostrarAltaMinuta, setMostrarAltaMinuta] = useState(() =>
+    hasSignificantTextDraft(initialTextDraftRef.current) &&
+    !hasSignificantAudioDraft(initialAudioDraftRef.current)
+  );
+  const [mostrarAudioMinuta, setMostrarAudioMinuta] = useState(() =>
+    hasSignificantAudioDraft(initialAudioDraftRef.current)
+  );
   const [mostrarAltaCompromiso, setMostrarAltaCompromiso] = useState(false);
   const [subiendoArchivo, setSubiendoArchivo] = useState(false);
   const [guardandoMinuta, setGuardandoMinuta] = useState(false);
@@ -72,13 +107,80 @@ export const MinutasTab: React.FC = () => {
 
   const fileInputRef = useRef<HTMLInputElement>(null);
 
-  // Form nueva minuta
-  const [minCodigo, setMinCodigo] = useState('');
-  const [minTitulo, setMinTitulo] = useState('');
-  const [minFecha, setMinFecha] = useState(hoyIso);
-  const [minFrente, setMinFrente] = useState(FRENTES_OPCIONES[0]);
-  const [minParticipantes, setMinParticipantes] = useState('UTE · Ingeniería / Proyectista · Inspección');
-  const [minTexto, setMinTexto] = useState('');
+  // Form nueva minuta (persistente en localStorage hasta que quede subida)
+  const [minCodigo, setMinCodigo] = useState(() => initialTextDraftRef.current?.minCodigo || '');
+  const [minTitulo, setMinTitulo] = useState(() => initialTextDraftRef.current?.minTitulo || '');
+  const [minFecha, setMinFecha] = useState(() => initialTextDraftRef.current?.minFecha || hoyIso);
+  const [minFrente, setMinFrente] = useState(
+    () => initialTextDraftRef.current?.minFrente || FRENTES_OPCIONES[0]
+  );
+  const [minParticipantes, setMinParticipantes] = useState(
+    () =>
+      initialTextDraftRef.current?.minParticipantes ||
+      'UTE · Ingeniería / Proyectista · Inspección'
+  );
+  const [minTexto, setMinTexto] = useState(() => initialTextDraftRef.current?.minTexto || '');
+  const [pendingFileBackup, setPendingFileBackup] = useState<PendingMinutaFileBackup | null>(null);
+  const fileHydratedRef = useRef(false);
+
+  useEffect(() => {
+    let cancel = false;
+    (async () => {
+      try {
+        const rec = await getPendingBlobIDB(PENDING_FILE_BLOB_ID);
+        if (!cancel && rec && rec.blob && rec.blob.size > 0) {
+          setPendingFileBackup({
+            nombre: rec.nombre,
+            mimeType: rec.mimeType,
+            size: rec.size,
+            blob: rec.blob,
+          });
+          setMostrarAltaMinuta(true);
+        }
+      } finally {
+        fileHydratedRef.current = true;
+      }
+    })();
+    return () => {
+      cancel = true;
+    };
+  }, []);
+
+  const tieneBorradorTextoGuardado = Boolean(
+    minCodigo.trim() || minTitulo.trim() || minTexto.trim() || pendingFileBackup
+  );
+
+  useEffect(() => {
+    if (!fileHydratedRef.current && !tieneBorradorTextoGuardado) return;
+    const draft = {
+      minCodigo,
+      minTitulo,
+      minFecha,
+      minFrente,
+      minParticipantes,
+      minTexto,
+      mostrarAltaMinuta,
+      pendingFileName: pendingFileBackup?.nombre || null,
+      pendingFileSize: pendingFileBackup?.size || null,
+      pendingFileMime: pendingFileBackup?.mimeType || null,
+      updatedAtMs: Date.now(),
+    };
+    if (hasSignificantTextDraft(draft)) {
+      saveTextMinutaDraft(draft);
+    } else {
+      clearTextMinutaDraft();
+    }
+  }, [
+    minCodigo,
+    minTitulo,
+    minFecha,
+    minFrente,
+    minParticipantes,
+    minTexto,
+    mostrarAltaMinuta,
+    pendingFileBackup,
+    tieneBorradorTextoGuardado,
+  ]);
 
   // Form nuevo compromiso puntual
   const [compMinutaId, setCompMinutaId] = useState('');
@@ -117,6 +219,7 @@ export const MinutasTab: React.FC = () => {
     mostrarAudioMinuta,
     puedeUsarModelosPagos,
     transcribirAudioMinuta,
+    reanudarTranscripcionAudio,
     registrarMinutaTexto,
     limpiarMensajes,
     setErrorAccion,
@@ -228,11 +331,24 @@ export const MinutasTab: React.FC = () => {
     await desconectarGoogleDrive();
   };
 
-  const handleArchivoMinuta = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    e.target.value = '';
-    if (!file) return;
+  const subirArchivoConRespaldo = async (file: File) => {
     limpiarMensajes();
+    const backup: PendingMinutaFileBackup = {
+      nombre: file.name,
+      mimeType: file.type || 'application/octet-stream',
+      size: file.size,
+      blob: file,
+    };
+    await savePendingBlobIDB({
+      id: PENDING_FILE_BLOB_ID,
+      kind: 'minuta_file',
+      nombre: backup.nombre,
+      mimeType: backup.mimeType,
+      size: backup.size,
+      createdAtMs: Date.now(),
+      blob: file,
+    });
+    setPendingFileBackup(backup);
     setSubiendoArchivo(true);
     try {
       const res = await subirMinutaArchivo(file, {
@@ -242,6 +358,9 @@ export const MinutasTab: React.FC = () => {
         frente: minFrente || undefined,
         participantes: minParticipantes.trim() || undefined,
       });
+      await deletePendingBlobIDB(PENDING_FILE_BLOB_ID);
+      clearTextMinutaDraft();
+      setPendingFileBackup(null);
       setMensajeOk(
         `Minuta ${res.minuta.codigo} cargada con ${res.compromisosExtraidos.length} compromiso(s) extraído(s).`
       );
@@ -250,10 +369,44 @@ export const MinutasTab: React.FC = () => {
       setMinTitulo('');
       setMinTexto('');
     } catch (err: any) {
-      setErrorAccion(err?.message || 'Error cargando el archivo de minuta.');
+      setErrorAccion(
+        `${err?.message || 'Error cargando el archivo de minuta.'} El archivo quedó guardado localmente en el navegador para reintentar.`
+      );
     } finally {
       setSubiendoArchivo(false);
     }
+  };
+
+  const handleArchivoMinuta = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    await subirArchivoConRespaldo(file);
+  };
+
+  const handleReintentarArchivoPendiente = async () => {
+    if (!pendingFileBackup || subiendoArchivo) return;
+    const file =
+      pendingFileBackup.blob instanceof File
+        ? pendingFileBackup.blob
+        : new File([pendingFileBackup.blob], pendingFileBackup.nombre, {
+            type: pendingFileBackup.mimeType,
+          });
+    await subirArchivoConRespaldo(file);
+  };
+
+  const handleDescartarArchivoPendiente = async () => {
+    await deletePendingBlobIDB(PENDING_FILE_BLOB_ID);
+    setPendingFileBackup(null);
+  };
+
+  const handleDescartarBorradorTexto = async () => {
+    await deletePendingBlobIDB(PENDING_FILE_BLOB_ID);
+    clearTextMinutaDraft();
+    setPendingFileBackup(null);
+    setMinCodigo('');
+    setMinTitulo('');
+    setMinTexto('');
   };
 
   const handleGuardarMinutaTexto = async (e: React.FormEvent) => {
@@ -274,6 +427,9 @@ export const MinutasTab: React.FC = () => {
         contenidoTexto: minTexto.trim(),
         extraerAutomaticamente: true,
       });
+      await deletePendingBlobIDB(PENDING_FILE_BLOB_ID);
+      clearTextMinutaDraft();
+      setPendingFileBackup(null);
       setMensajeOk(
         `Minuta ${res.minuta.codigo} registrada con ${res.compromisosExtraidos.length} compromiso(s).`
       );
@@ -282,7 +438,9 @@ export const MinutasTab: React.FC = () => {
       setMinTitulo('');
       setMinTexto('');
     } catch (err: any) {
-      setErrorAccion(err?.message || 'Error registrando la minuta.');
+      setErrorAccion(
+        `${err?.message || 'Error registrando la minuta.'} Tu borrador sigue guardado localmente en este navegador.`
+      );
     } finally {
       setGuardandoMinuta(false);
     }
@@ -446,6 +604,60 @@ export const MinutasTab: React.FC = () => {
         mensajeOk={mensajeOk}
       />
 
+      {!isOnline && (
+        <div className="bento-card p-3.5 border-amber-500/40 bg-amber-950/30 text-xs text-amber-200 flex items-start gap-2">
+          <WifiOff className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
+          <span>
+            Sin conexión a internet. Todos tus borradores de minutas, archivos y audios grabados quedan guardados automáticamente en este navegador hasta que recuperes la red y queden subidos.
+          </span>
+        </div>
+      )}
+
+      {!mostrarAudioMinuta &&
+        (audioStudio.pendingAudioBackup ||
+          audioStudio.resultadoAudio ||
+          audioStudio.borradorEditado.trim().length > 0) && (
+          <div className="bento-card p-3 border-amber-500/40 bg-amber-950/20 text-xs text-amber-200 flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <HardDrive className="w-4 h-4 text-amber-400 shrink-0" />
+              <span>
+                Tienes una minuta de audio pendiente guardada en el navegador sin subir todavía.
+              </span>
+            </div>
+            <button
+              type="button"
+              onClick={() => {
+                setMostrarAudioMinuta(true);
+                setMostrarAltaMinuta(false);
+              }}
+              className="px-3 py-1.5 rounded-lg bg-amber-600 hover:bg-amber-500 text-white text-[11px] font-bold cursor-pointer"
+            >
+              Recuperar y continuar
+            </button>
+          </div>
+        )}
+
+      {!mostrarAltaMinuta && tieneBorradorTextoGuardado && (
+        <div className="bento-card p-3 border-sky-500/40 bg-sky-950/20 text-xs text-sky-200 flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
+            <HardDrive className="w-4 h-4 text-sky-400 shrink-0" />
+            <span>
+              Tienes un borrador de minuta de texto/archivo guardado en este navegador sin subir.
+            </span>
+          </div>
+          <button
+            type="button"
+            onClick={() => {
+              setMostrarAltaMinuta(true);
+              setMostrarAudioMinuta(false);
+            }}
+            className="px-3 py-1.5 rounded-lg bg-sky-600 hover:bg-sky-500 text-white text-[11px] font-bold cursor-pointer"
+          >
+            Abrir borrador guardado
+          </button>
+        </div>
+      )}
+
       {mostrarAudioMinuta && (
         <AudioMinutaStudio
           minutas={minutas}
@@ -471,6 +683,11 @@ export const MinutasTab: React.FC = () => {
           setMinParticipantes={setMinParticipantes}
           minTexto={minTexto}
           setMinTexto={setMinTexto}
+          pendingFileBackup={pendingFileBackup}
+          tieneBorradorGuardado={tieneBorradorTextoGuardado}
+          onReintentarArchivoPendiente={handleReintentarArchivoPendiente}
+          onDescartarArchivoPendiente={handleDescartarArchivoPendiente}
+          onDescartarBorrador={handleDescartarBorradorTexto}
           handleArchivoMinuta={handleArchivoMinuta}
           handleGuardarMinutaTexto={handleGuardarMinutaTexto}
           onCancel={() => setMostrarAltaMinuta(false)}

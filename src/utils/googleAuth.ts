@@ -17,8 +17,10 @@ let tokenExpiresAt = 0;
 let cachedAccountEmail: string | null = null;
 let cachedAccountName: string | null = null;
 let needsExplicitConsent = false;
+let currentDriveExpiredNotice: string | null = null;
 
 const driveTokenListeners = new Set<(token: string | null) => void>();
+const driveExpiredNoticeListeners = new Set<(notice: string | null) => void>();
 
 function notifyDriveTokenListeners(token: string | null) {
   for (const cb of driveTokenListeners) {
@@ -28,11 +30,38 @@ function notifyDriveTokenListeners(token: string | null) {
   }
 }
 
+function notifyDriveExpiredNoticeListeners(notice: string | null) {
+  currentDriveExpiredNotice = notice;
+  for (const cb of driveExpiredNoticeListeners) {
+    try {
+      cb(notice);
+    } catch {}
+  }
+}
+
 export function subscribeDriveToken(cb: (token: string | null) => void): () => void {
   driveTokenListeners.add(cb);
   return () => {
     driveTokenListeners.delete(cb);
   };
+}
+
+export function subscribeDriveExpiredNotice(cb: (notice: string | null) => void): () => void {
+  driveExpiredNoticeListeners.add(cb);
+  cb(currentDriveExpiredNotice);
+  return () => {
+    driveExpiredNoticeListeners.delete(cb);
+  };
+}
+
+export function clearDriveExpiredNotice() {
+  if (currentDriveExpiredNotice !== null) {
+    notifyDriveExpiredNoticeListeners(null);
+  }
+}
+
+export function setDriveExpiredNotice(notice: string | null) {
+  notifyDriveExpiredNoticeListeners(notice);
 }
 
 export interface GoogleDriveAuthState {
@@ -59,6 +88,11 @@ export function getGoogleDriveAccessToken(): string | null {
     cachedAccessToken = null;
     tokenExpiresAt = 0;
     notifyDriveTokenListeners(null);
+    if (auth.currentUser) {
+      notifyDriveExpiredNoticeListeners(
+        'El permiso temporal de Google Drive venció, pero tu sesión en la app sigue activa. Haz clic en «Renovar Drive» cuando necesites consultar archivos.'
+      );
+    }
     return null;
   }
   return cachedAccessToken;
@@ -71,8 +105,8 @@ export function getGoogleDriveTokenInfo(): GoogleDriveTokenInfo {
     hasToken: Boolean(token),
     expiresAt: token ? tokenExpiresAt : 0,
     remainingMinutes: token ? Math.max(1, Math.round(remainingMs / 60000)) : 0,
-    accountEmail: token ? cachedAccountEmail || auth.currentUser?.email || null : null,
-    accountName: token ? cachedAccountName || auth.currentUser?.displayName || null : null,
+    accountEmail: token ? cachedAccountEmail || auth.currentUser?.email || null : cachedAccountEmail,
+    accountName: token ? cachedAccountName || auth.currentUser?.displayName || null : cachedAccountName,
     needsExplicitConsent,
   };
 }
@@ -100,7 +134,7 @@ export function esErrorPopupBloqueado(err: unknown): boolean {
   );
 }
 
-function esErrorPermisoOAuthDrive(err: unknown): boolean {
+export function esErrorPermisoOAuthDrive(err: unknown): boolean {
   const msg = String((err as any)?.message || err || '').toLowerCase();
   return (
     msg.includes('401') ||
@@ -153,6 +187,7 @@ export async function signInWithGoogleDrive(options?: {
   forceConsent?: boolean;
   includeDriveScope?: boolean;
   loginHint?: string;
+  silentPrompt?: boolean;
 }): Promise<{
   user: User;
   accessToken: string | null;
@@ -164,11 +199,16 @@ export async function signInWithGoogleDrive(options?: {
   }
 
   const shouldConsent = Boolean(options?.forceConsent || (wantDriveScope && needsExplicitConsent));
+  const promptMode = options?.silentPrompt ? 'none' : shouldConsent ? 'consent' : 'select_account';
   const customParams: Record<string, string> = {
-    prompt: shouldConsent ? 'consent' : 'select_account',
+    prompt: promptMode,
     include_granted_scopes: 'true',
   };
-  const hint = (options?.loginHint || (!shouldConsent ? auth.currentUser?.email || '' : '')).trim();
+  const hint = (
+    options?.loginHint ||
+    cachedAccountEmail ||
+    (!shouldConsent ? auth.currentUser?.email || '' : '')
+  ).trim();
   if (hint) {
     customParams.login_hint = hint;
   }
@@ -186,6 +226,7 @@ export async function signInWithGoogleDrive(options?: {
       cachedAccountEmail = result.user.email || null;
       cachedAccountName = result.user.displayName || null;
       needsExplicitConsent = false;
+      notifyDriveExpiredNoticeListeners(null);
       notifyDriveTokenListeners(accessToken);
     } else if (wantDriveScope) {
       needsExplicitConsent = true;
@@ -200,6 +241,37 @@ export async function signInWithGoogleDrive(options?: {
   }
 }
 
+/**
+ * Intenta renovar silenciosamente el token OAuth de Google Drive manteniendo intacta la sesión de Firebase.
+ * Nunca cierra sesión de Firebase si el intento silencioso falla.
+ */
+export async function trySilentGoogleDriveRefresh(loginHint?: string): Promise<string | null> {
+  const existing = getGoogleDriveAccessToken();
+  if (existing) return existing;
+
+  const user = auth.currentUser;
+  const hasGoogleProvider = Boolean(
+    user?.providerData?.some(p => p.providerId === 'google.com')
+  );
+  if (!user || !hasGoogleProvider) {
+    return null;
+  }
+
+  try {
+    const res = await signInWithGoogleDrive({
+      silentPrompt: true,
+      includeDriveScope: true,
+      loginHint: loginHint || cachedAccountEmail || user.email || undefined,
+    });
+    return res.accessToken;
+  } catch {
+    notifyDriveExpiredNoticeListeners(
+      'El acceso temporal a Google Drive venció, pero tu sesión sigue activa. Presiona «Conectar / Renovar Drive» cuando quieras acceder a archivos de Drive.'
+    );
+    return null;
+  }
+}
+
 export async function ensureGoogleDriveAccessToken(forceConsent = false): Promise<string> {
   if (!forceConsent) {
     const current = getGoogleDriveAccessToken();
@@ -207,22 +279,31 @@ export async function ensureGoogleDriveAccessToken(forceConsent = false): Promis
   }
 
   // Un único popup directo en la cadena síncrona del clic: encadenar un segundo popup en catch() dispara auth/popup-blocked.
-  const res = await signInWithGoogleDrive({
-    forceConsent: forceConsent || needsExplicitConsent,
-    includeDriveScope: true,
-  });
-  if (!res.accessToken) {
-    needsExplicitConsent = true;
-    throw new Error(
-      'No se recibió el permiso de lectura de Google Drive. Vuelve a iniciar sesión y acepta la casilla de Google Drive.'
-    );
+  try {
+    const res = await signInWithGoogleDrive({
+      forceConsent: forceConsent || needsExplicitConsent,
+      includeDriveScope: true,
+    });
+    if (!res.accessToken) {
+      needsExplicitConsent = true;
+      throw new Error(
+        'No se recibió el permiso de lectura de Google Drive. Vuelve a iniciar sesión y acepta la casilla de Google Drive.'
+      );
+    }
+    return res.accessToken;
+  } catch (err: any) {
+    if (auth.currentUser && esErrorPopupBloqueado(err)) {
+      notifyDriveExpiredNoticeListeners(
+        'Tu sesión sigue activa, pero el acceso temporal a Google Drive requiere reautorización. Haz clic en «Renovar Drive».'
+      );
+    }
+    throw err;
   }
-  return res.accessToken;
 }
 
 /**
  * Ejecuta una operación contra Google Drive y, si falla por token expirado/HTTP 401 o falta de alcance (403),
- * limpia el token en memoria, solicita uno nuevo y reintenta automáticamente una vez.
+ * limpia solo el token en memoria de Drive (sin cerrar Firebase Auth), intenta renovarlo y emite aviso discreto si requiere clic manual.
  */
 export async function runWithDriveToken<T>(
   fn: (token: string) => Promise<T>,
@@ -236,20 +317,38 @@ export async function runWithDriveToken<T>(
       throw err;
     }
     const msg = String(err?.message || err || '').toLowerCase();
-    if (msg.includes('403') || msg.includes('scope') || msg.includes('insufficient') || msg.includes('permiso')) {
+    const isScopeIssue =
+      msg.includes('403') || msg.includes('scope') || msg.includes('insufficient') || msg.includes('permiso');
+    if (isScopeIssue) {
       needsExplicitConsent = true;
     }
+    const hintEmail = cachedAccountEmail || auth.currentUser?.email || undefined;
     clearGoogleDriveAccessToken();
+
+    // Si es expiración simple (no falta de scope), probar renovación silenciosa primero
+    if (!isScopeIssue) {
+      const silentToken = await trySilentGoogleDriveRefresh(hintEmail);
+      if (silentToken) {
+        return await fn(silentToken);
+      }
+    }
+
     try {
       const retryRes = await signInWithGoogleDrive({
         forceConsent: true,
         includeDriveScope: true,
+        loginHint: hintEmail,
       });
       if (!retryRes.accessToken) {
         throw err;
       }
       return await fn(retryRes.accessToken);
     } catch (popupErr: any) {
+      if (auth.currentUser) {
+        notifyDriveExpiredNoticeListeners(
+          'Tu sesión en la app sigue activa, pero el permiso de Google Drive expiró y requiere renovación manual («Renovar Drive»).'
+        );
+      }
       if (esErrorPopupBloqueado(popupErr)) {
         const out = new Error(
           'Tu sesión de Google Drive venció o faltan permisos y el navegador bloqueó el popup automático (auth/popup-blocked). Presiona «Conectar / Reautorizar Drive» nuevamente.'

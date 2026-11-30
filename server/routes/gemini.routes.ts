@@ -14,6 +14,8 @@ import {
   updateGeminiPrecisionConfig,
   resetGeminiUsoDiario,
   MASTER_ADMIN_EMAIL,
+  BALANCED_GEMINI_MODEL,
+  generarContenidoConFallback,
   isModelosPagosHabilitados,
   updateMasterControlIA,
   type IntentoModeloResultado,
@@ -406,6 +408,70 @@ export function createGeminiRouter(port: number): express.Router {
   router.post('/diagnostico', ejecutarDiagnosticoGemini);
   router.get('/ping', ejecutarDiagnosticoGemini);
   router.post('/ping', ejecutarDiagnosticoGemini);
+
+  router.post('/chat-title', async (req, res) => {
+    const rawMsg = typeof req.body?.mensaje === 'string' ? req.body.mensaje.trim() : '';
+    if (!rawMsg) {
+      res.status(400).json({ exito: false, error: 'El mensaje es requerido para generar título.' });
+      return;
+    }
+
+    const normalizarTitulo5Palabras = (raw: string, fallbackSrc: string): string => {
+      const cleaned = String(raw || '')
+        .replace(/[`*_#"“”'«»[\]()]/g, ' ')
+        .replace(/^(t[ií]tulo|tema|asunto|resumen)\s*:\s*/i, '')
+        .replace(/[\r\n]+/g, ' ')
+        .replace(/[.:;!?]+$/g, '')
+        .replace(/\s+/g, ' ')
+        .trim();
+      const words = cleaned.split(' ').filter(Boolean).slice(0, 5);
+      if (words.length === 0) {
+        const fbWords = fallbackSrc
+          .replace(/[\r\n]+/g, ' ')
+          .replace(/[^\p{L}\p{N}\s/-]/gu, ' ')
+          .replace(/\s+/g, ' ')
+          .trim()
+          .split(' ')
+          .filter(Boolean)
+          .slice(0, 5);
+        const fb = fbWords.join(' ') || 'Nueva consulta técnica';
+        return fb.charAt(0).toUpperCase() + fb.slice(1);
+      }
+      const joined = words.join(' ').slice(0, 80).trim();
+      return joined.charAt(0).toUpperCase() + joined.slice(1);
+    };
+
+    const mensajeAcotado = rawMsg.slice(0, 1200);
+    try {
+      const result = await generarContenidoConFallback({
+        ai: obtenerClienteGeminiActivo(),
+        model: BALANCED_GEMINI_MODEL,
+        contents: `Genera un título breve en español de MÁXIMO 5 palabras que resuma exactamente esta consulta técnica:\n\n${mensajeAcotado}`,
+        config: {
+          systemInstruction:
+            'Eres un asistente que titula conversaciones de ingeniería eléctrica y obras 132 kV. Responde ÚNICAMENTE con un título de máximo 5 palabras en español, sin comillas, sin punto final y sin prefijos.',
+          thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+          temperature: 0.2,
+          maxOutputTokens: 40,
+        },
+        timeoutMs: 12000,
+      });
+
+      const title = normalizarTitulo5Palabras(result.response.text || '', mensajeAcotado);
+      res.json({
+        exito: true,
+        title,
+        modelUsed: result.modelUsed,
+      });
+    } catch {
+      const title = normalizarTitulo5Palabras('', mensajeAcotado);
+      res.json({
+        exito: true,
+        title,
+        fallback: true,
+      });
+    }
+  });
 
   return router;
 }

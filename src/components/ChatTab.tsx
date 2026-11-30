@@ -50,7 +50,11 @@ import {
   Clock,
   FilePenLine,
   Activity,
+  PanelLeftOpen,
+  PanelLeftClose,
+  MessageSquarePlus,
 } from 'lucide-react';
+import { ChatHistorySidebar } from './chat/ChatHistorySidebar';
 
 type FiltroLibro = 'TODAS' | 'CRITICAS' | 'TRANSNOA' | 'UTE' | 'SIN_RESPUESTA' | 'CON_DISCREPANCIA';
 const ACTORES_LIBRO: ActorNotaLibro[] = [
@@ -90,8 +94,19 @@ const ESTADOS_LIBRO: EstadoRespuestaNota[] = [
 export const ChatTab: React.FC = () => {
   const {
     chatMessages,
+    threads,
+    activeThreadId,
+    isLoadingThreads,
+    isLoadingMessages,
+    createThread,
+    selectThread,
+    renameThread,
+    deleteThread,
     sendChatMessage,
     clearChat,
+    firebaseUid,
+    cloudUserEmail,
+    conectarNubeDispositivos,
     pliegosReales,
     planoCompararA,
     planoCompararB,
@@ -104,6 +119,9 @@ export const ChatTab: React.FC = () => {
     escaneoTruncadoNotasLibro,
     driveDocsCount,
     hasDriveToken,
+    driveTokenExpiredNotice,
+    dismissDriveTokenExpiredNotice,
+    intentarRenovarDriveSilencioso,
     driveFolderId,
     setDriveFolderId,
     driveConnectionState,
@@ -146,6 +164,16 @@ export const ChatTab: React.FC = () => {
   const [arrastrando, setArrastrando] = useState(false);
   const [conectandoDrive, setConectandoDrive] = useState(false);
   const [mostrarExploradorDrive, setMostrarExploradorDrive] = useState(false);
+  const [mostrarHistorialChat, setMostrarHistorialChat] = useState<boolean>(() => {
+    try {
+      const saved = localStorage.getItem('ui_chat_sidebar_open');
+      if (saved === 'true') return true;
+      if (saved === 'false') return false;
+      return typeof window !== 'undefined' ? window.innerWidth >= 1024 : true;
+    } catch {
+      return true;
+    }
+  });
   const [sincronizandoDocsDrive, setSincronizandoDocsDrive] = useState(false);
   const [avisoDocsDrive, setAvisoDocsDrive] = useState<{
     tipo: 'ok' | 'error';
@@ -472,12 +500,46 @@ export const ChatTab: React.FC = () => {
     }
   };
 
+  const handleToggleHistorialChat = () => {
+    setMostrarHistorialChat(prev => {
+      const next = !prev;
+      try {
+        localStorage.setItem('ui_chat_sidebar_open', String(next));
+      } catch {}
+      return next;
+    });
+  };
+
+  const handleNuevoChat = () => {
+    void createThread();
+  };
+
+  const handleRenovarDriveSilencioso = async () => {
+    setAvisoDocsDrive(null);
+    setConectandoDrive(true);
+    try {
+      const okSilencioso = await intentarRenovarDriveSilencioso();
+      if (okSilencioso) {
+        dismissDriveTokenExpiredNotice();
+        setAvisoDocsDrive({
+          tipo: 'ok',
+          texto: 'Permiso de Google Drive renovado silenciosamente sin cerrar tu sesión.',
+        });
+        return;
+      }
+      await handleConectarDriveParaChat(false);
+    } finally {
+      setConectandoDrive(false);
+    }
+  };
+
   const handleConectarDriveParaChat = async (forceConsent = false) => {
     setAvisoDocsDrive(null);
     setConectandoDrive(true);
     try {
       const ok = await conectarGoogleDriveChat({ forceConsent });
       if (ok) {
+        dismissDriveTokenExpiredNotice();
         setAvisoDocsDrive({
           tipo: 'ok',
           texto: 'Google Drive conectado y verificado para búsquedas en vivo (Memorias Descriptivas, Estudios de Suelos, Minutas y Notas).',
@@ -764,7 +826,7 @@ export const ChatTab: React.FC = () => {
 
   return (
     <div
-      className={`flex flex-col space-y-4 transition-colors ${
+      className={`flex flex-col lg:flex-row gap-4 items-start transition-colors ${
         arrastrando ? 'ring-2 ring-sky-500/60 rounded-2xl' : ''
       }`}
       onDragOver={e => {
@@ -774,12 +836,57 @@ export const ChatTab: React.FC = () => {
       onDragLeave={() => setArrastrando(false)}
       onDrop={handleDrop}
     >
+      <ChatHistorySidebar
+        isOpen={mostrarHistorialChat}
+        onCloseMobile={() => {
+          setMostrarHistorialChat(false);
+          try {
+            localStorage.setItem('ui_chat_sidebar_open', 'false');
+          } catch {}
+        }}
+        threads={threads}
+        activeThreadId={activeThreadId}
+        isLoadingThreads={isLoadingThreads}
+        isAuthenticated={Boolean(firebaseUid)}
+        cloudUserEmail={cloudUserEmail}
+        onCreateThread={handleNuevoChat}
+        onSelectThread={id => {
+          void selectThread(id);
+        }}
+        onRenameThread={renameThread}
+        onDeleteThread={deleteThread}
+        onConnectAccount={() => {
+          void conectarNubeDispositivos();
+        }}
+      />
+
+      <div className="flex-1 min-w-0 w-full flex flex-col space-y-4">
       {/* Cabecera e indicadores de documentación conectada */}
       <div className="bento-card p-4 sm:p-5 flex flex-col gap-3.5">
         {/* Fila superior: Título y barra de acciones sin comprimir el texto */}
         <div className="flex flex-col gap-3">
           <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2.5">
             <div className="flex items-center gap-3 min-w-0">
+              <button
+                type="button"
+                onClick={handleToggleHistorialChat}
+                className={`p-2 rounded-xl border transition-colors cursor-pointer shrink-0 flex items-center gap-1.5 text-xs font-semibold ${
+                  mostrarHistorialChat
+                    ? 'bg-sky-600/20 border-sky-500/40 text-sky-300'
+                    : 'bg-slate-900 hover:bg-slate-800 border-slate-700 text-slate-300'
+                }`}
+                title={mostrarHistorialChat ? 'Ocultar historial de chats' : 'Mostrar historial de chats'}
+                aria-label={mostrarHistorialChat ? 'Ocultar historial de chats' : 'Mostrar historial de chats'}
+              >
+                {mostrarHistorialChat ? (
+                  <PanelLeftClose className="w-4 h-4" />
+                ) : (
+                  <PanelLeftOpen className="w-4 h-4" />
+                )}
+                <span className="hidden xl:inline text-[11px]">
+                  Historial{threads.length > 0 ? ` (${threads.length})` : ''}
+                </span>
+              </button>
               <div className="w-9 h-9 rounded-xl bg-sky-500/10 border border-sky-500/20 flex items-center justify-center text-sky-400 shrink-0">
                 <Bot className="w-5 h-5" />
               </div>
@@ -794,6 +901,15 @@ export const ChatTab: React.FC = () => {
             </div>
 
             <div className="flex flex-wrap items-center gap-2 shrink-0">
+              <button
+                type="button"
+                onClick={handleNuevoChat}
+                className="px-2.5 py-1.5 rounded-lg bg-sky-600/20 hover:bg-sky-600/35 border border-sky-500/40 text-sky-200 text-xs font-bold flex items-center gap-1.5 cursor-pointer transition-colors whitespace-nowrap shrink-0"
+                title="Iniciar un nuevo hilo de conversación"
+              >
+                <MessageSquarePlus className="w-3.5 h-3.5" />
+                <span>+ Nuevo chat</span>
+              </button>
               {hasDriveToken ? (
                 <div className="inline-flex flex-wrap items-center gap-1.5 px-2.5 py-1 rounded-lg bg-teal-950/60 border border-teal-500/35 text-[11px] text-teal-200">
                   <ShieldCheck className="w-3.5 h-3.5 text-teal-400 shrink-0" />
@@ -1661,6 +1777,33 @@ export const ChatTab: React.FC = () => {
           );
         })()}
 
+        {driveTokenExpiredNotice && !hasDriveToken && (
+          <div className="px-3 py-2 rounded-lg text-[11px] border bg-amber-500/10 border-amber-500/30 text-amber-200 flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2 min-w-0">
+              <AlertTriangle className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+              <span className="leading-snug">{driveTokenExpiredNotice}</span>
+            </div>
+            <div className="flex items-center gap-1.5 shrink-0">
+              <button
+                type="button"
+                onClick={() => void handleRenovarDriveSilencioso()}
+                disabled={conectandoDrive}
+                className="px-2.5 py-1 rounded-md bg-amber-500/20 hover:bg-amber-500/35 border border-amber-400/50 text-amber-100 text-[10px] font-bold cursor-pointer disabled:opacity-60"
+              >
+                {conectandoDrive ? 'Renovando...' : 'Renovar Drive'}
+              </button>
+              <button
+                type="button"
+                onClick={dismissDriveTokenExpiredNotice}
+                className="p-1 text-slate-400 hover:text-white cursor-pointer"
+                title="Ocultar aviso"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          </div>
+        )}
+
         {avisoDocsDrive && (
           <div
             className={`px-3 py-2.5 rounded-lg text-[11px] border flex flex-col gap-2 ${
@@ -2280,6 +2423,12 @@ export const ChatTab: React.FC = () => {
         ref={messagesContainerRef}
         className="bento-card p-3 sm:p-4 space-y-3 sm:space-y-4 min-h-[360px] sm:min-h-[420px] max-h-[600px] overflow-y-auto overflow-x-hidden scroll-smooth"
       >
+        {isLoadingMessages && (
+          <div className="flex items-center gap-2 px-3 py-2 rounded-xl bg-slate-900/90 border border-slate-800 text-[11px] text-sky-300">
+            <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
+            <span>Cargando mensajes de la conversación...</span>
+          </div>
+        )}
         {chatMessages.map(msg => (
           <div
             key={msg.id}
@@ -2443,6 +2592,7 @@ export const ChatTab: React.FC = () => {
             <span className="font-mono tabular-nums">{inputText.length} caracteres</span>
           )}
         </div>
+      </div>
       </div>
     </div>
   );

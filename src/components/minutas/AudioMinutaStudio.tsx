@@ -1,27 +1,34 @@
 import React from 'react';
 import {
+  AlertTriangle,
   CheckCircle2,
   ChevronDown,
   ChevronUp,
+  Download,
   FileAudio,
   FileDown,
+  HardDrive,
   Loader2,
   Mic,
   Pause,
   Play,
   Printer,
+  RotateCcw,
   Sparkles,
   Square,
+  Trash2,
 } from 'lucide-react';
 import { AudioMinutaResultado, SubidaProgresoInfo } from '../../context/AppContext';
 import { MinutaReunion } from '../../types';
 import { descargarMarkdownComoWord } from '../../utils/exportWord';
+import { formatBytesCompact } from '../../utils/minutaDraftStorage';
 import {
   AudioConfigStatus,
   formatearCronometro,
   FRENTES_OPCIONES,
   imprimirMarkdownComoPdf,
 } from './minutasHelpers';
+import type { PendingAudioBackup } from './useAudioMinutaRecorder';
 
 interface AudioMinutaStudioProps {
   minutas: MinutaReunion[];
@@ -54,11 +61,16 @@ interface AudioMinutaStudioProps {
   verTranscripcionLiteral: boolean;
   setVerTranscripcionLiteral: React.Dispatch<React.SetStateAction<boolean>>;
   guardandoBorradorAudio: boolean;
+  pendingAudioBackup: PendingAudioBackup | null;
+  draftAudioRecuperadoNotice: string | null;
   handleIniciarGrabacionReunion: () => Promise<void>;
   handlePausarReanudarGrabacion: () => void;
   handleFinalizarGrabacion: () => void;
   handleDescartarGrabacion: () => void;
   handleSubirArchivoAudio: (e: React.ChangeEvent<HTMLInputElement>) => Promise<void>;
+  handleReintentarAudioPendiente: () => Promise<void>;
+  handleDescargarAudioPendiente: () => void;
+  handleDescartarAudioPendiente: () => Promise<void>;
   handleGuardarBorradorAudioComoMinuta: () => Promise<void>;
 }
 
@@ -87,17 +99,21 @@ export const AudioMinutaStudio: React.FC<AudioMinutaStudioProps> = ({
   procesandoAudio,
   progresoAudio,
   resultadoAudio,
-  setResultadoAudio,
   borradorEditado,
   setBorradorEditado,
   verTranscripcionLiteral,
   setVerTranscripcionLiteral,
   guardandoBorradorAudio,
+  pendingAudioBackup,
+  draftAudioRecuperadoNotice,
   handleIniciarGrabacionReunion,
   handlePausarReanudarGrabacion,
   handleFinalizarGrabacion,
   handleDescartarGrabacion,
   handleSubirArchivoAudio,
+  handleReintentarAudioPendiente,
+  handleDescargarAudioPendiente,
+  handleDescartarAudioPendiente,
   handleGuardarBorradorAudioComoMinuta,
 }) => {
   return (
@@ -124,10 +140,63 @@ export const AudioMinutaStudio: React.FC<AudioMinutaStudioProps> = ({
             )}
           </div>
           <p className="text-[11px] text-slate-400">
-            Soporta grabaciones en vivo y archivos de hasta 2+ horas (.mp3, .m4a, .wav, .webm, .ogg, .mp4). El servidor divide el audio en tramos de 15 min (&lt;25 MB) para transcribirlo gratis con Groq Whisper y redactar la minuta siguiendo el modelo elegido.
+            Soporta grabaciones en vivo y archivos de hasta 2+ horas (.mp3, .m4a, .wav, .webm, .ogg, .mp4). Cada tramo grabado y los borradores quedan guardados en este navegador hasta que la minuta quede subida.
           </p>
         </div>
       </div>
+
+      {/* Aviso de recuperación / respaldo local persistente */}
+      {(pendingAudioBackup || draftAudioRecuperadoNotice) && !procesandoAudio && (
+        <div className="p-3.5 rounded-xl bg-amber-950/30 border border-amber-500/40 space-y-2.5 text-xs">
+          <div className="flex items-start gap-2 text-amber-200">
+            <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
+            <div className="space-y-0.5">
+              <p className="font-bold">
+                {pendingAudioBackup
+                  ? 'Audio pendiente guardado en el navegador (listo para reintentar o descargar)'
+                  : 'Borrador de minuta de audio recuperado'}
+              </p>
+              <p className="text-[11px] text-amber-200/80">
+                {draftAudioRecuperadoNotice ||
+                  `El archivo "${pendingAudioBackup?.nombre}" (${formatBytesCompact(pendingAudioBackup?.size || 0)}) se conserva localmente hasta completar la transcripción y el guardado.`}
+              </p>
+            </div>
+          </div>
+
+          {pendingAudioBackup && (
+            <div className="flex flex-wrap items-center gap-2 pt-1">
+              <span className="text-[11px] font-mono text-slate-300 inline-flex items-center gap-1 mr-1">
+                <HardDrive className="w-3.5 h-3.5 text-amber-400" />
+                {pendingAudioBackup.nombre} ({formatBytesCompact(pendingAudioBackup.size)})
+              </span>
+              <button
+                type="button"
+                onClick={() => void handleReintentarAudioPendiente()}
+                className="px-3 py-1.5 rounded-lg bg-amber-600 hover:bg-amber-500 text-white text-[11px] font-bold inline-flex items-center gap-1.5 cursor-pointer"
+              >
+                <RotateCcw className="w-3.5 h-3.5" />
+                <span>Reintentar transcripción</span>
+              </button>
+              <button
+                type="button"
+                onClick={handleDescargarAudioPendiente}
+                className="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 text-[11px] font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+              >
+                <Download className="w-3.5 h-3.5" />
+                <span>Descargar audio local</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => void handleDescartarAudioPendiente()}
+                className="px-3 py-1.5 rounded-lg bg-slate-900 hover:bg-rose-950/50 border border-slate-800 text-slate-400 hover:text-rose-300 text-[11px] inline-flex items-center gap-1.5 cursor-pointer"
+              >
+                <Trash2 className="w-3.5 h-3.5" />
+                <span>Descartar respaldo</span>
+              </button>
+            </div>
+          )}
+        </div>
+      )}
 
       {/* Configuración de modelo y metadatos */}
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3 text-xs">
@@ -441,17 +510,19 @@ export const AudioMinutaStudio: React.FC<AudioMinutaStudioProps> = ({
             )}
           </div>
 
-          <div className="flex flex-wrap justify-end gap-2">
-            <button
-              type="button"
-              onClick={() => {
-                setResultadoAudio(null);
-                setBorradorEditado('');
-              }}
-              className="px-3.5 py-2 rounded-xl bg-slate-900 hover:bg-slate-800 border border-slate-800 text-slate-400 text-xs cursor-pointer"
-            >
-              Descartar
-            </button>
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <span className="text-[11px] text-emerald-300/80 inline-flex items-center gap-1.5">
+              <HardDrive className="w-3.5 h-3.5" />
+              <span>Guardado automáticamente en este navegador hasta que confirmes la subida.</span>
+            </span>
+            <div className="flex flex-wrap justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => void handleDescartarAudioPendiente()}
+                className="px-3.5 py-2 rounded-xl bg-slate-900 hover:bg-slate-800 border border-slate-800 text-slate-400 text-xs cursor-pointer"
+              >
+                Descartar
+              </button>
             <button
               type="button"
               onClick={handleGuardarBorradorAudioComoMinuta}
@@ -470,6 +541,7 @@ export const AudioMinutaStudio: React.FC<AudioMinutaStudioProps> = ({
                 </>
               )}
             </button>
+            </div>
           </div>
         </div>
       )}

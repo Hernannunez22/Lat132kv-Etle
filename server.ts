@@ -2969,6 +2969,10 @@ app.post('/api/chat/stream', async (req, res) => {
       historialMensajes
     );
 
+    const driveTokenExpired = Boolean(
+      driveRes.errorDrive && /401|expir|invalid|unauthorized|revoked/i.test(driveRes.errorDrive)
+    );
+
     const { thinkingEnum, thinkingLabel } = determinarThinkingLevelDinamico(decision, mensaje);
 
     let avisoErrorGemini = '';
@@ -2997,6 +3001,7 @@ app.post('/api/chat/stream', async (req, res) => {
               fuente: `${orRes.modelUsed}-stream`,
               nuevosDriveLeidos: driveRes.nuevosLeidos,
               driveDocsTotal: obraState.storeDriveDocumentos.length,
+              ...(driveTokenExpired ? { driveTokenExpired: true } : {}),
               precisionMeta: {
                 nivelId: decision.def.nivelId,
                 etiquetaNivel: decision.def.etiquetaNivel,
@@ -3072,6 +3077,7 @@ app.post('/api/chat/stream', async (req, res) => {
               fuente: `${modelUsed}-stream`,
               nuevosDriveLeidos: driveRes.nuevosLeidos,
               driveDocsTotal: obraState.storeDriveDocumentos.length,
+              ...(driveTokenExpired ? { driveTokenExpired: true } : {}),
               precisionMeta: {
                 nivelId: decision.def.nivelId,
                 etiquetaNivel: decision.def.etiquetaNivel,
@@ -3111,6 +3117,7 @@ app.post('/api/chat/stream', async (req, res) => {
       fuente: 'indice-local-rapido',
       nuevosDriveLeidos: driveRes.nuevosLeidos,
       driveDocsTotal: obraState.storeDriveDocumentos.length,
+      ...(driveTokenExpired ? { driveTokenExpired: true } : {}),
     });
     res.end();
   } catch (err: any) {
@@ -3234,6 +3241,10 @@ app.post('/api/chat', async (req, res) => {
       historialMensajes
     );
 
+    const driveTokenExpired = Boolean(
+      driveRes.errorDrive && /401|expir|invalid|unauthorized|revoked/i.test(driveRes.errorDrive)
+    );
+
     const { thinkingEnum, thinkingLabel } = determinarThinkingLevelDinamico(decision, mensaje);
 
     let avisoErrorGemini = '';
@@ -3260,6 +3271,7 @@ app.post('/api/chat', async (req, res) => {
               respuesta: orRes.texto,
               nuevosDriveLeidos: driveRes.nuevosLeidos,
               driveDocsTotal: obraState.storeDriveDocumentos.length,
+              ...(driveTokenExpired ? { driveTokenExpired: true } : {}),
               precisionMeta: {
                 nivelId: decision.def.nivelId,
                 etiquetaNivel: decision.def.etiquetaNivel,
@@ -3321,6 +3333,7 @@ app.post('/api/chat', async (req, res) => {
               respuesta: response.text,
               nuevosDriveLeidos: driveRes.nuevosLeidos,
               driveDocsTotal: obraState.storeDriveDocumentos.length,
+              ...(driveTokenExpired ? { driveTokenExpired: true } : {}),
               precisionMeta: {
                 nivelId: decision.def.nivelId,
                 etiquetaNivel: decision.def.etiquetaNivel,
@@ -3358,6 +3371,7 @@ app.post('/api/chat', async (req, res) => {
       )}`,
       nuevosDriveLeidos: driveRes.nuevosLeidos,
       driveDocsTotal: obraState.storeDriveDocumentos.length,
+      ...(driveTokenExpired ? { driveTokenExpired: true } : {}),
     });
   } catch (err: any) {
     res.status(500).json({ exito: false, error: err?.message || 'Error en procesamiento' });

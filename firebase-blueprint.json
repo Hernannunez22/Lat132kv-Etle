@@ -584,12 +584,54 @@
         "updatedAt": { "type": "string", "format": "date-time" }
       },
       "required": ["id", "workspaceId", "modelosPagosHabilitados", "usuariosPagosAutorizados", "updatedByEmail", "updatedByUid", "createdAt", "updatedAt"]
+    },
+    "ChatThread": {
+      "title": "ChatThread",
+      "description": "User-owned multi-thread AI chat conversation header synchronized across sessions.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "title": { "type": "string", "minLength": 1, "maxLength": 160 },
+        "lastMessagePreview": { "type": "string", "maxLength": 240 },
+        "messageCount": { "type": "number" },
+        "titleGenerated": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "ownerId", "title", "lastMessagePreview", "messageCount", "titleGenerated", "createdAt", "updatedAt"]
+    },
+    "ChatThreadMessage": {
+      "title": "ChatThreadMessage",
+      "description": "Single user or AI assistant message stored inside a user's chatThread.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "threadId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "texto": { "type": "string", "minLength": 1, "maxLength": 150000 },
+        "esUsuario": { "type": "boolean" },
+        "fecha": { "type": "string", "maxLength": 64 },
+        "adjuntosNombres": { "type": "array" },
+        "precisionMetaJson": { "type": "string", "maxLength": 2000 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "threadId", "ownerId", "texto", "esUsuario", "fecha", "adjuntosNombres", "precisionMetaJson", "createdAt", "updatedAt"]
     }
   },
   "firestore": {
     "/users/{userId}/private/{docId}": {
       "schema": { "$ref": "#/entities/UserProfilePrivate" },
       "description": "Isolated private PII user profile."
+    },
+    "/users/{userId}/chatThreads/{threadId}": {
+      "schema": { "$ref": "#/entities/ChatThread" },
+      "description": "Owner-only multi-thread AI conversation headers."
+    },
+    "/users/{userId}/chatThreads/{threadId}/messages/{messageId}": {
+      "schema": { "$ref": "#/entities/ChatThreadMessage" },
+      "description": "Owner-only chat messages belonging to a specific chatThread."
     },
     "/workspaces/{workspaceId}": {
       "schema": { "$ref": "#/entities/Workspace" },

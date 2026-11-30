@@ -7,7 +7,7 @@ import {
   updateProfile,
   User,
 } from 'firebase/auth';
-import { auth } from '../firebase';
+import { auth, authPersistenceReady } from '../firebase';
 
 export function traducirErrorFirebaseAuth(err: unknown): string {
   const code = String((err as { code?: string } | null)?.code || '');
@@ -54,6 +54,7 @@ export async function registrarConCorreoCorporativo(params: {
   }
 
   try {
+    await authPersistenceReady;
     const cred = await createUserWithEmailAndPassword(auth, emailClean, params.password);
     const nombreLimpio = (params.nombre || '').trim();
     if (nombreLimpio) {
@@ -83,6 +84,7 @@ export async function iniciarSesionCorreoCorporativo(params: {
   }
 
   try {
+    await authPersistenceReady;
     const cred = await signInWithEmailAndPassword(auth, emailClean, params.password);
     return {
       user: cred.user,

@@ -15,6 +15,7 @@ import {
   NotaAudio,
   FotoCampo,
   MensajeChat,
+  ChatThread,
   PliegoReal,
   PlanoComparacionDoc,
   ChatAdjuntoPdf,
@@ -83,6 +84,7 @@ interface AppContextType {
   config: AppConfig;
   connectionStatus: string;
   cloudSyncStatus: CloudSyncStatus;
+  firebaseUid: string | null;
   cloudUserEmail: string | null;
   cloudRole: 'admin' | 'engineer' | null;
   invitedEmailHint: string;
@@ -94,6 +96,10 @@ interface AppContextType {
   audiosCampo: NotaAudio[];
   fotosCampo: FotoCampo[];
   chatMessages: MensajeChat[];
+  threads: ChatThread[];
+  activeThreadId: string | null;
+  isLoadingThreads: boolean;
+  isLoadingMessages: boolean;
   ultimoInforme: string;
   totalPlanificados: number;
   planificadosPorFrente: Record<string, number>;
@@ -161,6 +167,9 @@ interface AppContextType {
   escaneoTruncadoNotasLibro: boolean;
   driveDocsCount: number;
   hasDriveToken: boolean;
+  driveTokenExpiredNotice: string | null;
+  dismissDriveTokenExpiredNotice: () => void;
+  intentarRenovarDriveSilencioso: () => Promise<boolean>;
   driveFolderId: string;
   setDriveFolderId: (val: string) => void;
   driveConnectionState: DriveConnectionState;
@@ -251,7 +260,12 @@ interface AppContextType {
       frente?: string;
       participantes?: string;
       motor?: 'gratuito' | 'gemini';
+      onJobIdCreated?: (jobId: string) => void;
     },
+    onProgress?: (info: SubidaProgresoInfo) => void
+  ) => Promise<AudioMinutaResultado>;
+  reanudarTranscripcionAudio: (
+    jobId: string,
     onProgress?: (info: SubidaProgresoInfo) => void
   ) => Promise<AudioMinutaResultado>;
   registrarMinutaTexto: (payload: {
@@ -315,6 +329,11 @@ interface AppContextType {
   addAudio: (audio: NotaAudio) => void;
   actualizarAudioTranscripcion: (id: string, transcripcion: string) => void;
   deleteAudio: (id: string) => void;
+  subscribeToThreads: (uidOverride?: string) => () => void;
+  createThread: (title?: string) => Promise<string | null>;
+  selectThread: (threadId: string) => Promise<void>;
+  renameThread: (threadId: string, title: string) => Promise<void>;
+  deleteThread: (threadId: string) => Promise<void>;
   sendChatMessage: (texto: string, precisionOverride?: PrecisionNivelId) => Promise<void>;
   extraerDePliego: (consulta: string) => Promise<string>;
   clearChat: () => void;
@@ -840,6 +859,7 @@ const AppAggregator: React.FC<{ children: ReactNode }> = ({ children }) => {
       sincronizarMinutasDrive: minutasCtx.sincronizarMinutasDrive,
       subirMinutaArchivo: minutasCtx.subirMinutaArchivo,
       transcribirAudioMinuta: minutasCtx.transcribirAudioMinuta,
+      reanudarTranscripcionAudio: minutasCtx.reanudarTranscripcionAudio,
       registrarMinutaTexto: minutasCtx.registrarMinutaTexto,
       eliminarMinuta: minutasCtx.eliminarMinuta,
       agregarCompromisoMinuta: minutasCtx.agregarCompromisoMinuta,
@@ -867,6 +887,7 @@ const AppAggregator: React.FC<{ children: ReactNode }> = ({ children }) => {
       config: authCtx.config,
       updateConfig: authCtx.updateConfig,
       cloudSyncStatus: authCtx.cloudSyncStatus,
+      firebaseUid: authCtx.firebaseUid,
       cloudUserEmail: authCtx.cloudUserEmail,
       cloudRole: authCtx.cloudRole,
       conectarNubeDispositivos: authCtx.conectarNubeDispositivos,
@@ -896,6 +917,9 @@ const AppAggregator: React.FC<{ children: ReactNode }> = ({ children }) => {
       // Drive
       driveDocsCount: drive.driveDocsCount,
       hasDriveToken: drive.hasDriveToken,
+      driveTokenExpiredNotice: drive.driveTokenExpiredNotice,
+      dismissDriveTokenExpiredNotice: drive.dismissDriveTokenExpiredNotice,
+      intentarRenovarDriveSilencioso: drive.intentarRenovarDriveSilencioso,
       driveFolderId: drive.driveFolderId,
       setDriveFolderId: drive.setDriveFolderId,
       driveConnectionState: drive.driveConnectionState,
@@ -907,6 +931,15 @@ const AppAggregator: React.FC<{ children: ReactNode }> = ({ children }) => {
 
       // Chat
       chatMessages: chat.chatMessages,
+      threads: chat.threads,
+      activeThreadId: chat.activeThreadId,
+      isLoadingThreads: chat.isLoadingThreads,
+      isLoadingMessages: chat.isLoadingMessages,
+      subscribeToThreads: chat.subscribeToThreads,
+      createThread: chat.createThread,
+      selectThread: chat.selectThread,
+      renameThread: chat.renameThread,
+      deleteThread: chat.deleteThread,
       sendChatMessage: chat.sendChatMessage,
       clearChat: chat.clearChat,
     }),

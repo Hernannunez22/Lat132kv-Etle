@@ -15,9 +15,10 @@ import {
   GeminiPrecisionState,
   PoliticaLimiteModelo,
 } from '../types';
-import { auth } from '../firebase';
+import { auth, authPersistenceReady } from '../firebase';
 import { apiFetch, readJsonResponse } from '../utils/apiClient';
 import {
+  clearDriveExpiredNotice,
   clearGoogleDriveAccessToken,
   getGoogleDriveAccessToken,
   signInWithGoogleDrive,
@@ -51,6 +52,7 @@ export interface AuthContextType {
   setConfig: React.Dispatch<React.SetStateAction<AppConfig>>;
   updateConfig: (cfg: AppConfig) => void;
   cloudSyncStatus: CloudSyncStatus;
+  firebaseUid: string | null;
   cloudUserEmail: string | null;
   cloudRole: 'admin' | 'engineer' | null;
   cloudSession: WorkspaceSessionInfo | null;
@@ -106,6 +108,7 @@ export const AuthProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
   }));
 
   const [cloudSyncStatus, setCloudSyncStatus] = useState<CloudSyncStatus>('sin-sesion');
+  const [firebaseUid, setFirebaseUid] = useState<string | null>(null);
   const [cloudUserEmail, setCloudUserEmail] = useState<string | null>(null);
   const [cloudSession, setCloudSession] = useState<WorkspaceSessionInfo | null>(null);
   const cloudSessionRef = useRef<WorkspaceSessionInfo | null>(null);
@@ -391,6 +394,8 @@ export const AuthProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
     ): Promise<'sincronizado' | 'verificacion-pendiente' | 'acceso-pendiente' | 'sin-sesion'> => {
       if (!user) {
         clearGoogleDriveAccessToken();
+        clearDriveExpiredNotice();
+        setFirebaseUid(null);
         setCloudSession(null);
         cloudSessionRef.current = null;
         setCloudUserEmail(null);
@@ -402,6 +407,7 @@ export const AuthProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
       setCloudUserEmail(user.email || null);
 
       if (!user.emailVerified) {
+        setFirebaseUid(null);
         setCloudSession(null);
         cloudSessionRef.current = null;
         setCloudSyncStatus('verificacion-pendiente');
@@ -409,6 +415,7 @@ export const AuthProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
         return 'verificacion-pendiente';
       }
 
+      setFirebaseUid(user.uid);
       setCloudSyncStatus('conectando');
 
       try {
@@ -437,16 +444,23 @@ export const AuthProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
     [setConnectionStatus]
   );
 
-  // Escucha Firebase Auth para todos los dispositivos
+  // Escucha Firebase Auth con browserLocalPersistence garantizado para mantener la sesión tras recargas/cierres
   useEffect(() => {
     let cancelado = false;
-    const unsubAuth = onAuthStateChanged(auth, async user => {
-      await attachUserToWorkspace(user, () => cancelado);
+    let unsubAuth: (() => void) | null = null;
+
+    void authPersistenceReady.finally(() => {
+      if (cancelado) return;
+      unsubAuth = onAuthStateChanged(auth, async user => {
+        await attachUserToWorkspace(user, () => cancelado);
+      });
     });
 
     return () => {
       cancelado = true;
-      unsubAuth();
+      if (unsubAuth) {
+        unsubAuth();
+      }
     };
   }, [attachUserToWorkspace]);
 
@@ -509,6 +523,8 @@ export const AuthProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
 
   const desconectarNubeDispositivos = useCallback(async () => {
     await signOutGoogleDrive();
+    clearDriveExpiredNotice();
+    setFirebaseUid(null);
     setCloudSession(null);
     cloudSessionRef.current = null;
     setCloudUserEmail(null);
@@ -562,6 +578,7 @@ export const AuthProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
       setConfig,
       updateConfig,
       cloudSyncStatus,
+      firebaseUid,
       cloudUserEmail,
       cloudRole,
       cloudSession,
@@ -596,6 +613,7 @@ export const AuthProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
       config,
       updateConfig,
       cloudSyncStatus,
+      firebaseUid,
       cloudUserEmail,
       cloudRole,
       cloudSession,

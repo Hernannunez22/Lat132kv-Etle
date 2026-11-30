@@ -71,7 +71,12 @@ export interface MinutasContextType {
       frente?: string;
       participantes?: string;
       motor?: 'gratuito' | 'gemini';
+      onJobIdCreated?: (jobId: string) => void;
     },
+    onProgress?: (info: SubidaProgresoInfo) => void
+  ) => Promise<AudioMinutaResultado>;
+  reanudarTranscripcionAudio: (
+    jobId: string,
     onProgress?: (info: SubidaProgresoInfo) => void
   ) => Promise<AudioMinutaResultado>;
   registrarMinutaTexto: (payload: {
@@ -320,6 +325,83 @@ export const MinutasProvider: React.FC<{ children: ReactNode }> = ({ children })
     [minutas, compromisosMinutas, notasPedido, cloudSessionRef, persistirMinutasLocal]
   );
 
+  const pollAudioJobEstado = useCallback(
+    async (
+      id: string,
+      onProgress?: (info: SubidaProgresoInfo) => void
+    ): Promise<AudioMinutaResultado> => {
+      let fallosRedConsecutivos = 0;
+      const MAX_FALLOS_RED = 12;
+
+      while (true) {
+        await new Promise(r => setTimeout(r, fallosRedConsecutivos > 0 ? 2000 : 700));
+        try {
+          const stRes = await apiFetch(`/api/minutas/audio/estado/${encodeURIComponent(id)}`);
+          if (!stRes.ok) {
+            if (stRes.status >= 500 && fallosRedConsecutivos < MAX_FALLOS_RED) {
+              fallosRedConsecutivos++;
+              onProgress?.({
+                fase: 'procesando',
+                porcentaje: 15,
+                detalle: `Reconectando con servidor (${fallosRedConsecutivos}/${MAX_FALLOS_RED})...`,
+              });
+              continue;
+            }
+            const errData = await tryReadJsonResponse(stRes);
+            throw new Error(
+              errData?.error || 'Se perdió el seguimiento de transcripción en el servidor.'
+            );
+          }
+          fallosRedConsecutivos = 0;
+          const stData = await readJsonResponse(stRes, 'Error consultando progreso de audio');
+          if (stData.estado === 'error') {
+            throw new Error(stData.error || 'Error procesando el audio de reunión');
+          }
+          onProgress?.({
+            fase: 'procesando',
+            porcentaje: Number(stData.progreso) || 10,
+            detalle: stData.detalle || 'Transcribiendo audio con Groq Whisper...',
+          });
+          if (stData.estado === 'completado' && stData.resultado) {
+            return stData.resultado as AudioMinutaResultado;
+          }
+        } catch (err: any) {
+          const msg = String(err?.message || '');
+          const esErrorLogicoServidor =
+            msg.includes('no encontrado') ||
+            msg.includes('Error procesando el audio') ||
+            msg.includes('Identificador inválido') ||
+            msg.includes('Se perdió el seguimiento');
+          if (esErrorLogicoServidor || fallosRedConsecutivos >= MAX_FALLOS_RED) {
+            throw err;
+          }
+          fallosRedConsecutivos++;
+          onProgress?.({
+            fase: 'procesando',
+            porcentaje: 15,
+            detalle: `Conexión inestable, esperando red para retomar seguimiento (${fallosRedConsecutivos}/${MAX_FALLOS_RED})...`,
+          });
+        }
+      }
+    },
+    []
+  );
+
+  const reanudarTranscripcionAudio = useCallback(
+    async (
+      jobId: string,
+      onProgress?: (info: SubidaProgresoInfo) => void
+    ): Promise<AudioMinutaResultado> => {
+      onProgress?.({
+        fase: 'procesando',
+        porcentaje: 10,
+        detalle: 'Verificando si el servidor continuó la transcripción pendiente...',
+      });
+      return pollAudioJobEstado(jobId, onProgress);
+    },
+    [pollAudioJobEstado]
+  );
+
   const transcribirAudioMinuta = useCallback(
     async (
       audio: Blob | File,
@@ -332,6 +414,7 @@ export const MinutasProvider: React.FC<{ children: ReactNode }> = ({ children })
         frente?: string;
         participantes?: string;
         motor?: 'gratuito' | 'gemini';
+        onJobIdCreated?: (jobId: string) => void;
       },
       onProgress?: (info: SubidaProgresoInfo) => void
     ): Promise<AudioMinutaResultado> => {
@@ -375,6 +458,7 @@ export const MinutasProvider: React.FC<{ children: ReactNode }> = ({ children })
           const errData = await tryReadJsonResponse(res);
           throw new Error(errData?.error || `Error enviando audio (HTTP ${res.status})`);
         }
+        options?.onJobIdCreated?.(id);
       } else {
         const CHUNK_SIZE = 4 * 1024 * 1024;
         onProgress?.({
@@ -466,32 +550,12 @@ export const MinutasProvider: React.FC<{ children: ReactNode }> = ({ children })
           const errData = await tryReadJsonResponse(finRes);
           throw new Error(errData?.error || 'Error finalizando subida de audio');
         }
+        options?.onJobIdCreated?.(id);
       }
 
-      while (true) {
-        await new Promise(r => setTimeout(r, 700));
-        const stRes = await apiFetch(`/api/minutas/audio/estado/${encodeURIComponent(id)}`);
-        if (!stRes.ok) {
-          const errData = await tryReadJsonResponse(stRes);
-          throw new Error(
-            errData?.error || 'Se perdió el seguimiento de transcripción en el servidor.'
-          );
-        }
-        const stData = await readJsonResponse(stRes, 'Error consultando progreso de audio');
-        if (stData.estado === 'error') {
-          throw new Error(stData.error || 'Error procesando el audio de reunión');
-        }
-        onProgress?.({
-          fase: 'procesando',
-          porcentaje: Number(stData.progreso) || 10,
-          detalle: stData.detalle || 'Transcribiendo audio con Groq Whisper...',
-        });
-        if (stData.estado === 'completado' && stData.resultado) {
-          return stData.resultado as AudioMinutaResultado;
-        }
-      }
+      return pollAudioJobEstado(id, onProgress);
     },
-    [puedeUsarModelosPagos]
+    [puedeUsarModelosPagos, pollAudioJobEstado]
   );
 
   const registrarMinutaTexto = useCallback(
@@ -731,6 +795,7 @@ export const MinutasProvider: React.FC<{ children: ReactNode }> = ({ children })
       sincronizarMinutasDrive,
       subirMinutaArchivo,
       transcribirAudioMinuta,
+      reanudarTranscripcionAudio,
       registrarMinutaTexto,
       eliminarMinuta,
       agregarCompromisoMinuta,
@@ -748,6 +813,7 @@ export const MinutasProvider: React.FC<{ children: ReactNode }> = ({ children })
       sincronizarMinutasDrive,
       subirMinutaArchivo,
       transcribirAudioMinuta,
+      reanudarTranscripcionAudio,
       registrarMinutaTexto,
       eliminarMinuta,
       agregarCompromisoMinuta,

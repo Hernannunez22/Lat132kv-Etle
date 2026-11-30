@@ -187,6 +187,17 @@ export interface MensajeChat {
   fecha?: string;
   adjuntosNombres?: string[];
   precisionMeta?: GeminiPrecisionMeta;
+  createdAtMs?: number;
+}
+
+export interface ChatThread {
+  id: string;
+  title: string;
+  lastMessagePreview: string;
+  messageCount: number;
+  titleGenerated: boolean;
+  createdAtMs: number;
+  updatedAtMs: number;
 }
 
 export interface AppConfig {

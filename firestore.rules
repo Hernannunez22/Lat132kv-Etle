@@ -513,13 +513,60 @@ service cloud.firestore {
         data.updatedAt is timestamp;
     }
 
+    function isValidChatThread(data, userId, threadId) {
+      return data.keys().hasAll([
+          'id', 'ownerId', 'title', 'lastMessagePreview',
+          'messageCount', 'titleGenerated', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'id', 'ownerId', 'title', 'lastMessagePreview',
+          'messageCount', 'titleGenerated', 'createdAt', 'updatedAt'
+        ]) &&
+        isValidId(data.id) &&
+        data.id == threadId &&
+        isValidId(data.ownerId) &&
+        data.ownerId == userId &&
+        isStringBounded(data.title, 1, 160) &&
+        isStringBounded(data.lastMessagePreview, 0, 240) &&
+        data.messageCount is number &&
+        data.messageCount >= 0 &&
+        data.messageCount <= 5000 &&
+        data.titleGenerated is bool &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidChatThreadMessage(data, userId, threadId, messageId) {
+      return data.keys().hasAll([
+          'id', 'threadId', 'ownerId', 'texto', 'esUsuario',
+          'fecha', 'adjuntosNombres', 'precisionMetaJson', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'id', 'threadId', 'ownerId', 'texto', 'esUsuario',
+          'fecha', 'adjuntosNombres', 'precisionMetaJson', 'createdAt', 'updatedAt'
+        ]) &&
+        isValidId(data.id) &&
+        data.id == messageId &&
+        isValidId(data.threadId) &&
+        data.threadId == threadId &&
+        isValidId(data.ownerId) &&
+        data.ownerId == userId &&
+        isStringBounded(data.texto, 1, 150000) &&
+        data.esUsuario is bool &&
+        isStringBounded(data.fecha, 0, 64) &&
+        isStringListBounded(data.adjuntosNombres, 20) &&
+        isStringBounded(data.precisionMetaJson, 0, 2000) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
     // 4. Health-check doc for startup connection check
     match /test/{docId} {
       allow get: if isSignedIn() && isValidId(docId);
       allow list, create, update, delete: if false;
     }
 
-    // 5. Private PII User Profiles (Split Collection)
+    // 5. Private PII User Profiles & Owner-Only Chat Threads
     match /users/{userId}/private/{docId} {
       allow get: if isOwner(userId) && isValidId(userId) && isValidId(docId);
       allow list: if isVerifiedUser() && existing().uid == request.auth.uid;
@@ -534,6 +581,47 @@ service cloud.firestore {
         incoming().updatedAt == request.time &&
         incoming().diff(existing()).affectedKeys().hasOnly(['email', 'displayName', 'lastDevice', 'updatedAt']);
       allow delete: if isOwner(userId) && isValidId(userId) && isValidId(docId);
+    }
+
+    match /users/{userId}/chatThreads/{threadId} {
+      allow get: if isOwner(userId) && isValidId(userId) && isValidId(threadId);
+      allow list: if isOwner(userId) && isValidId(userId) && existing().ownerId == request.auth.uid;
+      allow create: if isOwner(userId) && isValidId(userId) && isValidId(threadId) &&
+        isValidChatThread(incoming(), userId, threadId) &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+      allow update: if isOwner(userId) && isValidId(userId) && isValidId(threadId) &&
+        isValidChatThread(incoming(), userId, threadId) &&
+        incoming().id == existing().id &&
+        incoming().ownerId == existing().ownerId &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'title', 'lastMessagePreview', 'messageCount', 'titleGenerated', 'updatedAt'
+        ]);
+      allow delete: if isOwner(userId) && isValidId(userId) && isValidId(threadId);
+
+      match /messages/{messageId} {
+        allow get: if isOwner(userId) && isValidId(userId) && isValidId(threadId) && isValidId(messageId);
+        allow list: if isOwner(userId) && isValidId(userId) && isValidId(threadId) &&
+          existing().ownerId == request.auth.uid;
+        allow create: if isOwner(userId) && isValidId(userId) && isValidId(threadId) && isValidId(messageId) &&
+          isValidChatThreadMessage(incoming(), userId, threadId, messageId) &&
+          incoming().createdAt == request.time &&
+          incoming().updatedAt == request.time &&
+          exists(/databases/$(database)/documents/users/$(userId)/chatThreads/$(threadId));
+        allow update: if isOwner(userId) && isValidId(userId) && isValidId(threadId) && isValidId(messageId) &&
+          isValidChatThreadMessage(incoming(), userId, threadId, messageId) &&
+          incoming().id == existing().id &&
+          incoming().threadId == existing().threadId &&
+          incoming().ownerId == existing().ownerId &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().updatedAt == request.time &&
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'texto', 'fecha', 'adjuntosNombres', 'precisionMetaJson', 'updatedAt'
+          ]);
+        allow delete: if isOwner(userId) && isValidId(userId) && isValidId(threadId) && isValidId(messageId);
+      }
     }
 
     // 6. Workspaces & Master Gate Subcollections

@@ -4,6 +4,7 @@ import {
   doc,
   getDoc,
   getDocs,
+  increment,
   onSnapshot,
   query,
   serverTimestamp,
@@ -19,10 +20,13 @@ import { db, handleFirestoreError, OperationType } from '../firebase';
 import type {
   AppConfig,
   ChatAdjuntoPdf,
+  ChatThread,
   CompromisoMinuta,
   FotoCampo,
+  GeminiPrecisionMeta,
   Hito,
   Interferencia,
+  MensajeChat,
   MinutaReunion,
   NotaAudio,
   NotaLibro,
@@ -1387,3 +1391,268 @@ export async function setWorkspaceIAControl(
   }
 }
 
+// ============================================================================
+// Multi-Thread Chat History Sync (users/{userId}/chatThreads/{threadId})
+// ============================================================================
+
+function timestampToMs(val: unknown, fallbackId?: string): number {
+  if (val && typeof (val as Timestamp).toMillis === 'function') {
+    return (val as Timestamp).toMillis();
+  }
+  if (fallbackId) {
+    const m = /^(?:usr|ai)-(\d+)$/.exec(fallbackId);
+    if (m) return Number(m[1]);
+  }
+  return Date.now();
+}
+
+export async function createChatThreadDoc(params: {
+  uid: string;
+  threadId?: string;
+  title?: string;
+  titleGenerated?: boolean;
+}): Promise<string> {
+  const safeUid = sanitizeFirestoreId(params.uid, 'usr');
+  const safeThreadId = sanitizeFirestoreId(
+    params.threadId || `thr_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`,
+    'thr'
+  );
+  const pathStr = `users/${safeUid}/chatThreads/${safeThreadId}`;
+  const ref = doc(db, 'users', safeUid, 'chatThreads', safeThreadId);
+
+  try {
+    await setDoc(ref, {
+      id: safeThreadId,
+      ownerId: safeUid,
+      title: clampStr(params.title || 'Nuevo chat', 160) || 'Nuevo chat',
+      lastMessagePreview: '',
+      messageCount: 0,
+      titleGenerated: Boolean(params.titleGenerated),
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+    return safeThreadId;
+  } catch (err) {
+    handleFirestoreError(err, OperationType.CREATE, pathStr);
+  }
+}
+
+export function subscribeChatThreads(
+  uid: string,
+  onChange: (threads: ChatThread[]) => void,
+  onError?: (err: unknown) => void
+): () => void {
+  const safeUid = sanitizeFirestoreId(uid, 'usr');
+  const pathStr = `users/${safeUid}/chatThreads`;
+  const qRef = query(
+    collection(db, 'users', safeUid, 'chatThreads'),
+    where('ownerId', '==', safeUid)
+  );
+
+  return onSnapshot(
+    qRef,
+    snap => {
+      const threads: ChatThread[] = snap.docs
+        .map(d => {
+          const data = d.data();
+          return {
+            id: d.id,
+            title: clampStr(data.title || 'Nuevo chat', 160) || 'Nuevo chat',
+            lastMessagePreview: clampStr(data.lastMessagePreview || '', 240),
+            messageCount: typeof data.messageCount === 'number' ? data.messageCount : 0,
+            titleGenerated: Boolean(data.titleGenerated),
+            createdAtMs: timestampToMs(data.createdAt),
+            updatedAtMs: timestampToMs(data.updatedAt),
+          };
+        })
+        .sort((a, b) => b.updatedAtMs - a.updatedAtMs || b.createdAtMs - a.createdAtMs);
+      onChange(threads);
+    },
+    err => {
+      try {
+        handleFirestoreError(err, OperationType.LIST, pathStr);
+      } catch (wrapped) {
+        if (onError) onError(wrapped);
+      }
+    }
+  );
+}
+
+export function subscribeChatThreadMessages(
+  uid: string,
+  threadId: string,
+  onChange: (messages: MensajeChat[]) => void,
+  onError?: (err: unknown) => void
+): () => void {
+  const safeUid = sanitizeFirestoreId(uid, 'usr');
+  const safeThreadId = sanitizeFirestoreId(threadId, 'thr');
+  const pathStr = `users/${safeUid}/chatThreads/${safeThreadId}/messages`;
+  const qRef = query(
+    collection(db, 'users', safeUid, 'chatThreads', safeThreadId, 'messages'),
+    where('ownerId', '==', safeUid)
+  );
+
+  return onSnapshot(
+    qRef,
+    snap => {
+      const msgs: MensajeChat[] = snap.docs
+        .map(d => {
+          const data = d.data();
+          let precisionMeta: GeminiPrecisionMeta | undefined;
+          if (typeof data.precisionMetaJson === 'string' && data.precisionMetaJson.trim()) {
+            try {
+              precisionMeta = JSON.parse(data.precisionMetaJson) as GeminiPrecisionMeta;
+            } catch {}
+          }
+          const adjNombres = Array.isArray(data.adjuntosNombres)
+            ? data.adjuntosNombres.filter((x: unknown): x is string => typeof x === 'string' && x.length > 0)
+            : [];
+          return {
+            id: d.id,
+            texto: typeof data.texto === 'string' ? data.texto : '',
+            esUsuario: Boolean(data.esUsuario),
+            fecha: typeof data.fecha === 'string' ? data.fecha : '',
+            ...(adjNombres.length > 0 ? { adjuntosNombres: adjNombres } : {}),
+            ...(precisionMeta ? { precisionMeta } : {}),
+            createdAtMs: timestampToMs(data.createdAt, d.id),
+          };
+        })
+        .sort(
+          (a, b) =>
+            (a.createdAtMs ?? 0) - (b.createdAtMs ?? 0) || a.id.localeCompare(b.id)
+        );
+      onChange(msgs);
+    },
+    err => {
+      try {
+        handleFirestoreError(err, OperationType.LIST, pathStr);
+      } catch (wrapped) {
+        if (onError) onError(wrapped);
+      }
+    }
+  );
+}
+
+export async function saveChatMessageToThread(params: {
+  uid: string;
+  threadId: string;
+  message: MensajeChat;
+  updateThreadPreview?: boolean;
+}): Promise<void> {
+  const safeUid = sanitizeFirestoreId(params.uid, 'usr');
+  const safeThreadId = sanitizeFirestoreId(params.threadId, 'thr');
+  const safeMsgId = sanitizeFirestoreId(params.message.id, 'msg');
+  const msgPath = `users/${safeUid}/chatThreads/${safeThreadId}/messages/${safeMsgId}`;
+  const msgRef = doc(db, 'users', safeUid, 'chatThreads', safeThreadId, 'messages', safeMsgId);
+  const threadRef = doc(db, 'users', safeUid, 'chatThreads', safeThreadId);
+
+  const textoFinal = clampStr(params.message.texto || '...', 150000) || '...';
+  const fechaFinal = clampStr(params.message.fecha || '', 64);
+  const adjuntosNombres = clampStringArray(params.message.adjuntosNombres, 20, 260);
+  let precisionMetaJson = '';
+  if (params.message.precisionMeta) {
+    try {
+      precisionMetaJson = clampStr(JSON.stringify(params.message.precisionMeta), 2000);
+    } catch {
+      precisionMetaJson = '';
+    }
+  }
+
+  try {
+    const existingSnap = await getDoc(msgRef);
+    const batch = writeBatch(db);
+    if (!existingSnap.exists()) {
+      batch.set(msgRef, {
+        id: safeMsgId,
+        threadId: safeThreadId,
+        ownerId: safeUid,
+        texto: textoFinal,
+        esUsuario: Boolean(params.message.esUsuario),
+        fecha: fechaFinal,
+        adjuntosNombres,
+        precisionMetaJson,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+      batch.update(threadRef, {
+        lastMessagePreview: clampStr(textoFinal.replace(/\s+/g, ' ').trim(), 240),
+        messageCount: increment(1),
+        updatedAt: serverTimestamp(),
+      });
+    } else {
+      batch.update(msgRef, {
+        texto: textoFinal,
+        fecha: fechaFinal,
+        adjuntosNombres,
+        precisionMetaJson,
+        updatedAt: serverTimestamp(),
+      });
+      if (params.updateThreadPreview !== false) {
+        batch.update(threadRef, {
+          lastMessagePreview: clampStr(textoFinal.replace(/\s+/g, ' ').trim(), 240),
+          updatedAt: serverTimestamp(),
+        });
+      }
+    }
+    await batch.commit();
+  } catch (err) {
+    handleFirestoreError(err, OperationType.WRITE, msgPath);
+  }
+}
+
+export async function renameChatThreadDoc(params: {
+  uid: string;
+  threadId: string;
+  title: string;
+  titleGenerated?: boolean;
+}): Promise<void> {
+  const safeUid = sanitizeFirestoreId(params.uid, 'usr');
+  const safeThreadId = sanitizeFirestoreId(params.threadId, 'thr');
+  const pathStr = `users/${safeUid}/chatThreads/${safeThreadId}`;
+  const threadRef = doc(db, 'users', safeUid, 'chatThreads', safeThreadId);
+  const cleanTitle = clampStr(params.title.trim() || 'Nuevo chat', 160) || 'Nuevo chat';
+
+  const payload: Record<string, any> = {
+    title: cleanTitle,
+    updatedAt: serverTimestamp(),
+  };
+  if (typeof params.titleGenerated === 'boolean') {
+    payload.titleGenerated = params.titleGenerated;
+  }
+
+  try {
+    await updateDoc(threadRef, payload);
+  } catch (err) {
+    handleFirestoreError(err, OperationType.UPDATE, pathStr);
+  }
+}
+
+export async function deleteChatThreadCascade(uid: string, threadId: string): Promise<void> {
+  const safeUid = sanitizeFirestoreId(uid, 'usr');
+  const safeThreadId = sanitizeFirestoreId(threadId, 'thr');
+  const pathStr = `users/${safeUid}/chatThreads/${safeThreadId}`;
+
+  try {
+    const msgsSnap = await getDocs(
+      query(
+        collection(db, 'users', safeUid, 'chatThreads', safeThreadId, 'messages'),
+        where('ownerId', '==', safeUid)
+      )
+    );
+    let batch = writeBatch(db);
+    let ops = 0;
+    for (const d of msgsSnap.docs) {
+      batch.delete(d.ref);
+      ops++;
+      if (ops >= 350) {
+        await batch.commit();
+        batch = writeBatch(db);
+        ops = 0;
+      }
+    }
+    batch.delete(doc(db, 'users', safeUid, 'chatThreads', safeThreadId));
+    await batch.commit();
+  } catch (err) {
+    handleFirestoreError(err, OperationType.DELETE, pathStr);
+  }
+}

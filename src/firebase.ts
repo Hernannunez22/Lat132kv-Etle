@@ -1,5 +1,10 @@
 import { initializeApp, getApps, FirebaseApp } from 'firebase/app';
-import { getAuth, Auth } from 'firebase/auth';
+import {
+  getAuth,
+  Auth,
+  setPersistence,
+  browserLocalPersistence,
+} from 'firebase/auth';
 import {
   getFirestore,
   Firestore,
@@ -38,6 +43,13 @@ export const firebaseApp: FirebaseApp =
   getApps().length > 0 ? getApps()[0] : initializeApp(firebaseConfig);
 
 export const auth: Auth = getAuth(firebaseApp);
+
+export const authPersistenceReady: Promise<void> = setPersistence(
+  auth,
+  browserLocalPersistence
+).catch(err => {
+  console.warn('[Auth] No se pudo configurar browserLocalPersistence explícitamente:', err);
+});
 
 export const db: Firestore = getFirestore(
   firebaseApp,
