@@ -9,7 +9,8 @@ export type FiltroEstadoPlano =
   | 'aprobados_todos'
   | 'aprobado'
   | 'aprobado_con_observaciones'
-  | 'en_revision';
+  | 'en_revision'
+  | 'pendiente_emision';
 
 export type PlanosSubVista = 'planos' | 'equipamiento';
 
@@ -47,11 +48,13 @@ export interface Plano {
   proyecto: string;
   estado?: string;
   selloApc?: boolean;
+  emitido?: boolean;
   urlDrive?: string;
   urlR2?: string;
   fecha?: string;
   fechaDocumento?: string;
   fechaSubida?: string;
+  driveModifiedTime?: string;
   ordenServicioCodigo?: string;
   observacionesAprobacion?: string;
 }

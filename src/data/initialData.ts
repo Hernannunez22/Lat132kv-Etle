@@ -1,7 +1,14 @@
 import { FrenteObra, Hito, Plano, Interferencia } from '../types';
 
-// Total oficial de planos del Elenco Consolidado (Google Sheet: Seguimiento de Elencos)
+// Totales contractuales de respaldo inmediato (se actualizan automáticamente cuando Google Drive lee "Seguimiento de Elencos")
 export const TOTAL_PLANIFICADOS_CONTRATO_GLOBAL = 543;
+
+export const PLANIFICADOS_POR_FRENTE_CONTRATO: Record<string, number> = {
+  LAT: 159,
+  Leales: 170,
+  'Villa Quinteros': 114,
+  Bracho: 100,
+};
 
 export function matchPlanoFrente(proyecto: string, frenteId: string): boolean {
   if (!frenteId || frenteId === 'TODOS') return true;

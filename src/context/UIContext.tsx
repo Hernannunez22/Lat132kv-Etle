@@ -1,8 +1,25 @@
-import React, { createContext, useContext, useState, useMemo, ReactNode } from 'react';
+import React, {
+  createContext,
+  useContext,
+  useState,
+  useMemo,
+  useEffect,
+  useCallback,
+  useTransition,
+  ReactNode,
+} from 'react';
 import { FiltroEstadoPlano, PlanosSubVista, TabType } from '../types';
+import {
+  FirestoreConnectionState,
+  getFirestoreConnectionState,
+  subscribeFirestoreConnectionState,
+  verifyFirestoreServerReachable,
+} from '../firebase';
 
 export interface UIContextType {
   activeTab: TabType;
+  renderedTab: TabType;
+  isTabTransitionPending: boolean;
   setActiveTab: (tab: TabType) => void;
   selectedFrenteFilter: string;
   setSelectedFrenteFilter: (filter: string) => void;
@@ -12,6 +29,8 @@ export interface UIContextType {
   setSelectedPlanosSubVista: (vista: PlanosSubVista) => void;
   connectionStatus: string;
   setConnectionStatus: (status: string) => void;
+  firestoreConnectionState: FirestoreConnectionState;
+  reintentarConexionFirestore: () => Promise<boolean>;
   isSyncing: boolean;
   setIsSyncing: (syncing: boolean) => void;
   isSettingsOpen: boolean;
@@ -26,14 +45,40 @@ export interface UIContextType {
 const UIContext = createContext<UIContextType | undefined>(undefined);
 
 export const UIProvider: React.FC<{ children: ReactNode }> = ({ children }) => {
-  const [activeTab, setActiveTab] = useState<TabType>('dashboard');
+  const [activeTab, setActiveTabState] = useState<TabType>('dashboard');
+  const [renderedTab, setRenderedTab] = useState<TabType>('dashboard');
+  const [isTabTransitionPending, startTabTransition] = useTransition();
   const [selectedFrenteFilter, setSelectedFrenteFilter] = useState<string>('TODOS');
   const [selectedEstadoPlanoFilter, setSelectedEstadoPlanoFilter] =
     useState<FiltroEstadoPlano>('todos');
   const [selectedPlanosSubVista, setSelectedPlanosSubVista] =
     useState<PlanosSubVista>('planos');
   const [connectionStatus, setConnectionStatus] = useState<string>('Conectado');
+  const [firestoreConnectionState, setFirestoreConnectionState] =
+    useState<FirestoreConnectionState>(() => getFirestoreConnectionState());
   const [isSyncing, setIsSyncing] = useState<boolean>(false);
+
+  const setActiveTab = useCallback((tab: TabType) => {
+    setActiveTabState(prev => (prev === tab ? prev : tab));
+    startTabTransition(() => {
+      setRenderedTab(prev => (prev === tab ? prev : tab));
+    });
+  }, []);
+
+  useEffect(() => {
+    return subscribeFirestoreConnectionState(state => {
+      setFirestoreConnectionState(state);
+      if (state.status === 'offline') {
+        setConnectionStatus('Sin conexión Firestore (Lectura protegida)');
+      } else if (state.status === 'cache') {
+        setConnectionStatus('Modo Caché Offline (Escritura bloqueada)');
+      }
+    });
+  }, []);
+
+  const reintentarConexionFirestore = useCallback(async () => {
+    return verifyFirestoreServerReachable();
+  }, []);
 
   const [invitedEmailHint] = useState<string>(() => {
     try {
@@ -59,6 +104,8 @@ export const UIProvider: React.FC<{ children: ReactNode }> = ({ children }) => {
   const value = useMemo<UIContextType>(
     () => ({
       activeTab,
+      renderedTab,
+      isTabTransitionPending,
       setActiveTab,
       selectedFrenteFilter,
       setSelectedFrenteFilter,
@@ -68,6 +115,8 @@ export const UIProvider: React.FC<{ children: ReactNode }> = ({ children }) => {
       setSelectedPlanosSubVista,
       connectionStatus,
       setConnectionStatus,
+      firestoreConnectionState,
+      reintentarConexionFirestore,
       isSyncing,
       setIsSyncing,
       isSettingsOpen,
@@ -80,10 +129,15 @@ export const UIProvider: React.FC<{ children: ReactNode }> = ({ children }) => {
     }),
     [
       activeTab,
+      renderedTab,
+      isTabTransitionPending,
+      setActiveTab,
       selectedFrenteFilter,
       selectedEstadoPlanoFilter,
       selectedPlanosSubVista,
       connectionStatus,
+      firestoreConnectionState,
+      reintentarConexionFirestore,
       isSyncing,
       isSettingsOpen,
       isHitosModalOpen,

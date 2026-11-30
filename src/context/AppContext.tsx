@@ -32,24 +32,15 @@ import {
   DriveConnectionState,
 } from '../types';
 import { apiFetch, tryReadJsonResponse } from '../utils/apiClient';
+import { FirestoreConnectionState } from '../firebase';
 import {
+  FIRESTORE_AUTO_SYNC_WRITES,
   WorkspaceInviteRecord,
-  backfillWorkspaceMemberUids,
   subscribeWorkspaceRealtime,
-  syncCompromisoToFirestore,
-  syncFotoCampoToFirestore,
-  syncHitosCollectionToFirestore,
-  syncInterferenciasCollectionToFirestore,
-  syncMinutaToFirestore,
-  syncNotasLibroCollectionToFirestore,
-  syncNotaPedidoToFirestore,
-  syncPlanosCollectionToFirestore,
-  syncPliegoToFirestore,
-  syncWorkspaceSettingsFields,
 } from '../utils/firestoreSync';
 import { UIProvider, useUI } from './UIContext';
 import { AuthProvider, useAuth } from './AuthContext';
-import { DriveProvider, useDrive } from './DriveContext';
+import { DriveProvider, useDrive, type DriveDocSummary } from './DriveContext';
 import { PliegosProvider, usePliegos } from './PliegosContext';
 import { ObraProvider, useObra } from './ObraContext';
 import { MinutasProvider, useMinutas } from './MinutasContext';
@@ -84,6 +75,8 @@ interface AppContextType {
   notasLibro: NotaLibro[];
   config: AppConfig;
   connectionStatus: string;
+  firestoreConnectionState: FirestoreConnectionState;
+  reintentarConexionFirestore: () => Promise<boolean>;
   cloudSyncStatus: CloudSyncStatus;
   firebaseUid: string | null;
   cloudUserEmail: string | null;
@@ -91,6 +84,8 @@ interface AppContextType {
   invitedEmailHint: string;
   megabytesR2: string;
   activeTab: TabType;
+  renderedTab: TabType;
+  isTabTransitionPending: boolean;
   selectedFrenteFilter: string;
   selectedEstadoPlanoFilter: FiltroEstadoPlano;
   selectedPlanosSubVista: PlanosSubVista;
@@ -111,11 +106,28 @@ interface AppContextType {
     ultimaSincronizacion: string | null;
     archivosAnalizados: number;
     folderId: string;
+    totalEmitidosElenco?: number;
+    totalPendientesElenco?: number;
+    archivosEmitidosDrive?: number;
+    tieneElencoMaestro?: boolean;
+    emitidosPorFrente?: Record<string, number>;
+    pendientesPorFrente?: Record<string, number>;
+    esLecturaCompleta?: boolean;
+    advertencias?: string[];
   };
   sincronizarElencosDrive: (params?: {
     accessToken?: string;
     folderId?: string;
-  }) => Promise<{ totalPlanificados: number; porFrente: Record<string, number>; fuente: string }>;
+  }) => Promise<{
+    totalPlanificados: number;
+    totalEmitidos: number;
+    totalPendientes: number;
+    porFrente: Record<string, number>;
+    emitidosPorFrente: Record<string, number>;
+    pendientesPorFrente: Record<string, number>;
+    fuente: string;
+    advertencias?: string[];
+  }>;
   isSettingsOpen: boolean;
   isHitosModalOpen: boolean;
   isPliegosModalOpen: boolean;
@@ -170,9 +182,11 @@ interface AppContextType {
   }>;
   archivosPendientesNotasLibro: number;
   escaneoTruncadoNotasLibro: boolean;
+  driveDocs: DriveDocSummary[];
   driveDocsCount: number;
   hasDriveToken: boolean;
   driveTokenExpiredNotice: string | null;
+  driveNeedsReauth: boolean;
   dismissDriveTokenExpiredNotice: () => void;
   intentarRenovarDriveSilencioso: () => Promise<boolean>;
   driveFolderId: string;
@@ -385,7 +399,7 @@ const AppAggregator: React.FC<{ children: ReactNode }> = ({ children }) => {
     setCloudSession,
     cloudSessionRef,
   } = authCtx;
-  const { setDriveDocsCount, setDriveFolderIdState } = drive;
+  const { setDriveDocs, setDriveDocsCount, setDriveFolderIdState } = drive;
   const {
     pliegosReales,
     setPliegosReales,
@@ -403,6 +417,8 @@ const AppAggregator: React.FC<{ children: ReactNode }> = ({ children }) => {
     setPlanos,
     hitos,
     setHitos,
+    totalPlanificados,
+    elencosMeta,
     aplicarResultadoElencos,
     setMegabytesR2,
     ultimoInforme,
@@ -430,10 +446,12 @@ const AppAggregator: React.FC<{ children: ReactNode }> = ({ children }) => {
     hidratarMinutasEnServidorLocal,
   } = minutasCtx;
 
-  // Refs para acceso seguro desde listeners/seeders sin disparar re-suscripciones
+  // Refs para acceso seguro desde listeners sin disparar re-suscripciones
   const stateSnapshotRef = useRef({
     hitos,
     planos,
+    totalPlanificados,
+    elencosMeta,
     pliegosReales,
     minutas,
     compromisosMinutas,
@@ -449,6 +467,8 @@ const AppAggregator: React.FC<{ children: ReactNode }> = ({ children }) => {
     stateSnapshotRef.current = {
       hitos,
       planos,
+      totalPlanificados,
+      elencosMeta,
       pliegosReales,
       minutas,
       compromisosMinutas,
@@ -463,6 +483,8 @@ const AppAggregator: React.FC<{ children: ReactNode }> = ({ children }) => {
   }, [
     hitos,
     planos,
+    totalPlanificados,
+    elencosMeta,
     pliegosReales,
     minutas,
     compromisosMinutas,
@@ -474,8 +496,6 @@ const AppAggregator: React.FC<{ children: ReactNode }> = ({ children }) => {
     ultimoInforme,
     fotosCampo,
   ]);
-
-  const backfilledMemberUidsKeyRef = useRef<string>('');
 
   // Al iniciar, sincronizar pliegos, planos comparador, minutas, interferencias, notas de libro y docs Drive del servidor
   useEffect(() => {
@@ -563,6 +583,9 @@ const AppAggregator: React.FC<{ children: ReactNode }> = ({ children }) => {
           if (typeof ddData?.total === 'number') {
             setDriveDocsCount(ddData.total);
           }
+          if (Array.isArray(ddData?.docs)) {
+            setDriveDocs(ddData.docs as DriveDocSummary[]);
+          }
         }
         if (resElencos.ok && !cancelado) {
           const elData = await tryReadJsonResponse(resElencos);
@@ -589,6 +612,7 @@ const AppAggregator: React.FC<{ children: ReactNode }> = ({ children }) => {
     setChatAdjuntos,
     setInterferencias,
     setNotasLibro,
+    setDriveDocs,
     setDriveDocsCount,
     aplicarResultadoElencos,
   ]);
@@ -605,51 +629,14 @@ const AppAggregator: React.FC<{ children: ReactNode }> = ({ children }) => {
     let cancelled = false;
 
     (async () => {
-      // Si el workspace es nuevo en Firestore, sembrar los datos locales actuales (sin datos ficticios de cruces)
-      if (!session.workspaceExists) {
-        const snap = stateSnapshotRef.current;
-        try {
-          await syncWorkspaceSettingsFields(session, {
-            config: snap.config,
-            notasCampo: snap.notasCampo,
-            ultimoInforme: snap.ultimoInforme,
-          });
-          if (snap.hitos.length > 0) {
-            await syncHitosCollectionToFirestore(session, snap.hitos, []);
-          }
-          if (snap.planos.length > 0) {
-            await syncPlanosCollectionToFirestore(session, snap.planos);
-          }
-          for (const pl of snap.pliegosReales) {
-            await syncPliegoToFirestore(session, pl);
-          }
-          for (const m of snap.minutas) {
-            await syncMinutaToFirestore(session, m);
-          }
-          for (const c of snap.compromisosMinutas) {
-            await syncCompromisoToFirestore(session, c);
-          }
-          for (const np of snap.notasPedido) {
-            await syncNotaPedidoToFirestore(session, np);
-          }
-          if (snap.interferencias.length > 0) {
-            await syncInterferenciasCollectionToFirestore(session, snap.interferencias, []);
-          }
-          if (snap.notasLibro.length > 0) {
-            await syncNotasLibroCollectionToFirestore(session, snap.notasLibro, []);
-          }
-          for (const ft of snap.fotosCampo) {
-            await syncFotoCampoToFirestore(session, ft);
-          }
-        } catch (seedErr) {
-          console.warn('[FirestoreSync] Error sembrando datos iniciales:', seedErr);
-        }
-      }
-
       if (cancelled) return;
 
+      // En Modo Directo Google Drive no sembramos escrituras automáticas en Firestore ni hacemos backfill masivo
+      void FIRESTORE_AUTO_SYNC_WRITES;
+
       unsubFirestore = subscribeWorkspaceRealtime(session, {
-        onWorkspaceFields: ws => {
+        onWorkspaceFields: (ws, meta) => {
+          if (meta?.fromCache) return;
           setConfig(prev => {
             const next: AppConfig = {
               apiUrl: ws.config.apiUrl ?? prev.apiUrl,
@@ -661,8 +648,10 @@ const AppAggregator: React.FC<{ children: ReactNode }> = ({ children }) => {
             localStorage.setItem('cfg_r2_bucket', next.r2Bucket);
             return next;
           });
-          setNotasCampoState(ws.notasCampo);
-          localStorage.setItem('notas_obra_132kv', ws.notasCampo);
+          if (ws.notasCampo) {
+            setNotasCampoState(ws.notasCampo);
+            localStorage.setItem('notas_obra_132kv', ws.notasCampo);
+          }
           if (ws.ultimoInforme) setUltimoInformeState(ws.ultimoInforme);
           if (ws.megabytesR2) setMegabytesR2(ws.megabytesR2);
           if (ws.defaultDriveFolderId && ws.defaultDriveFolderId.trim()) {
@@ -675,32 +664,31 @@ const AppAggregator: React.FC<{ children: ReactNode }> = ({ children }) => {
             } catch {}
           }
           setCloudSession(prev => (prev ? { ...prev, memberUids: ws.memberUids } : prev));
-
-          if (session.role === 'admin' && ws.memberUids.length > 1) {
-            const sigUids = [...ws.memberUids].sort().join(',');
-            if (backfilledMemberUidsKeyRef.current !== sigUids) {
-              backfilledMemberUidsKeyRef.current = sigUids;
-              void backfillWorkspaceMemberUids(
-                { ...session, memberUids: ws.memberUids },
-                ws.memberUids
-              );
-            }
-          }
         },
-        onHitos: items => {
+        onHitos: (items, meta) => {
+          if (meta?.fromCache || items.length === 0) return;
           setHitos(items);
           localStorage.setItem('cache_hitos_obra_132kv', JSON.stringify(items));
         },
-        onPlanos: items => {
+        onPlanos: (items, meta) => {
+          if (meta?.fromCache || items.length === 0) return;
+          const snap = stateSnapshotRef.current;
+          // Drive Elencos es la fuente autoritativa de planos y avances; nunca sobreescribir con Firestore
+          if (snap.totalPlanificados > 0 || snap.elencosMeta?.ultimaSincronizacion) {
+            return;
+          }
           setPlanos(items);
           localStorage.setItem('cache_planos_132kv', JSON.stringify(items));
         },
-        onInterferencias: items => {
+        onInterferencias: (items, meta) => {
+          if (meta?.fromCache || items.length === 0) return;
+          if (stateSnapshotRef.current.interferencias.some(x => x.origen === 'drive')) return;
           setInterferencias(items);
           localStorage.setItem('cache_interferencias_132kv', JSON.stringify(items));
           void hidratarInterferenciasEnServidorLocal(items);
         },
         onPliegos: items => {
+          if (items.length === 0) return;
           setPliegosReales(items);
           guardarMetadataLocal(items);
           for (const p of items) {
@@ -708,40 +696,48 @@ const AppAggregator: React.FC<{ children: ReactNode }> = ({ children }) => {
           }
         },
         onMinutas: items => {
+          if (items.length === 0) return;
           setMinutas(items);
           const snap = stateSnapshotRef.current;
           persistirMinutasLocal(items, snap.compromisosMinutas, snap.notasPedido);
           void hidratarMinutasEnServidorLocal(items, snap.compromisosMinutas, snap.notasPedido);
         },
         onCompromisos: items => {
+          if (items.length === 0) return;
           setCompromisosMinutas(items);
           const snap = stateSnapshotRef.current;
           persistirMinutasLocal(snap.minutas, items, snap.notasPedido);
           void hidratarMinutasEnServidorLocal(snap.minutas, items, snap.notasPedido);
         },
         onNotasPedido: items => {
+          if (items.length === 0) return;
           setNotasPedido(items);
           const snap = stateSnapshotRef.current;
           persistirMinutasLocal(snap.minutas, snap.compromisosMinutas, items);
           void hidratarMinutasEnServidorLocal(snap.minutas, snap.compromisosMinutas, items);
         },
         onFotosCampo: items => {
+          if (items.length === 0) return;
           setFotosCampo(items);
           try {
             localStorage.setItem('fotos_obra_132kv', JSON.stringify(items));
           } catch {}
         },
         onAudiosCampo: items => {
+          if (items.length === 0) return;
           setAudiosCampo(items);
           try {
             localStorage.setItem('audios_obra_132kv', JSON.stringify(items));
           } catch {}
         },
         onChatAdjuntos: items => {
+          if (items.length === 0) return;
           setChatAdjuntos(items);
           void hidratarChatAdjuntosEnServidorLocal(items);
         },
-        onNotasLibro: items => {
+        onNotasLibro: (items, meta) => {
+          if (meta?.fromCache || items.length === 0) return;
+          if (stateSnapshotRef.current.notasLibro.some(n => n.origen === 'drive')) return;
           setNotasLibro(items);
           try {
             localStorage.setItem('cache_notas_libro_132kv', JSON.stringify(items));
@@ -855,8 +851,12 @@ const AppAggregator: React.FC<{ children: ReactNode }> = ({ children }) => {
 
       // UI
       connectionStatus: ui.connectionStatus,
+      firestoreConnectionState: ui.firestoreConnectionState,
+      reintentarConexionFirestore: ui.reintentarConexionFirestore,
       invitedEmailHint: ui.invitedEmailHint,
       activeTab: ui.activeTab,
+      renderedTab: ui.renderedTab,
+      isTabTransitionPending: ui.isTabTransitionPending,
       selectedFrenteFilter: ui.selectedFrenteFilter,
       selectedEstadoPlanoFilter: ui.selectedEstadoPlanoFilter,
       selectedPlanosSubVista: ui.selectedPlanosSubVista,
@@ -904,9 +904,11 @@ const AppAggregator: React.FC<{ children: ReactNode }> = ({ children }) => {
       resetearUsoGemini: authCtx.resetearUsoGemini,
 
       // Drive
+      driveDocs: drive.driveDocs,
       driveDocsCount: drive.driveDocsCount,
       hasDriveToken: drive.hasDriveToken,
       driveTokenExpiredNotice: drive.driveTokenExpiredNotice,
+      driveNeedsReauth: drive.driveNeedsReauth,
       dismissDriveTokenExpiredNotice: drive.dismissDriveTokenExpiredNotice,
       intentarRenovarDriveSilencioso: drive.intentarRenovarDriveSilencioso,
       driveFolderId: drive.driveFolderId,

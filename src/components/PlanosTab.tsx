@@ -4,6 +4,7 @@ import { matchPlanoFrente } from '../data/initialData';
 import type { EquipamientoAprobadoItem, FiltroEstadoPlano, NotaLibro, Plano } from '../types';
 import {
   baseCodigoPlano,
+  calcularMetricasEmisionYAprobacion,
   consolidarCatalogoPlanos,
   evaluarAprobacionPlano,
   extraerEquipamientoAprobado,
@@ -57,6 +58,10 @@ export const PlanosTab: React.FC = () => {
   const {
     planos,
     notasLibro,
+    driveDocs,
+    totalPlanificados,
+    planificadosPorFrente,
+    elencosMeta,
     selectedFrenteFilter,
     setSelectedFrenteFilter,
     selectedEstadoPlanoFilter,
@@ -70,6 +75,7 @@ export const PlanosTab: React.FC = () => {
     driveFolderId,
     conectarGoogleDriveChat,
     sincronizarNotasLibroDrive,
+    sincronizarElencosDrive,
   } = useApp();
 
   const [searchQuery, setSearchQuery] = useState('');
@@ -78,6 +84,8 @@ export const PlanosTab: React.FC = () => {
   const [expandedNotaCodigo, setExpandedNotaCodigo] = useState<string | null>(null);
   const [sincronizandoNotas, setSincronizandoNotas] = useState(false);
   const [syncNotasAviso, setSyncNotasAviso] = useState<string | null>(null);
+  const [sincronizandoElencos, setSincronizandoElencos] = useState(false);
+  const [syncElencosError, setSyncElencosError] = useState<string | null>(null);
 
   const [planoModalState, setPlanoModalState] = useState<{
     plano: Plano;
@@ -103,8 +111,8 @@ export const PlanosTab: React.FC = () => {
 
   // Consolidar planos de ingeniería (excluyendo equipamiento principal de proveedores)
   const planosConsolidados = useMemo(
-    () => consolidarCatalogoPlanos(planos, notasLibro),
-    [planos, notasLibro]
+    () => consolidarCatalogoPlanos(planos, notasLibro, driveDocs),
+    [planos, notasLibro, driveDocs]
   );
 
   // Extraer aprobaciones y calificaciones de equipamiento principal desde Órdenes de Servicio
@@ -127,10 +135,10 @@ export const PlanosTab: React.FC = () => {
     for (let i = 0; i < planosConsolidados.length; i++) {
       const p = planosConsolidados[i];
       const key = `${(p.codigo || '').trim().toUpperCase()}#${i}`;
-      map.set(key, evaluarAprobacionPlano(p, notasLibro));
+      map.set(key, evaluarAprobacionPlano(p, notasLibro, driveDocs));
     }
     return map;
-  }, [planosConsolidados, notasLibro]);
+  }, [planosConsolidados, notasLibro, driveDocs]);
 
   // Filtro base (Frente + Búsqueda) para calcular contadores reales por estado
   const filtradosBase = useMemo(() => {
@@ -141,7 +149,7 @@ export const PlanosTab: React.FC = () => {
         idx,
         evalInfo:
           evaluacionesPorPlano.get(`${(plano.codigo || '').trim().toUpperCase()}#${idx}`) ||
-          evaluarAprobacionPlano(plano, notasLibro),
+          evaluarAprobacionPlano(plano, notasLibro, driveDocs),
       }))
       .filter(({ plano, evalInfo }) => {
         const matchFrente = matchPlanoFrente(plano.proyecto, selectedFrenteFilter);
@@ -158,27 +166,74 @@ export const PlanosTab: React.FC = () => {
           obsTxt.includes(q)
         );
       });
-  }, [planosConsolidados, evaluacionesPorPlano, notasLibro, selectedFrenteFilter, searchQuery]);
+  }, [planosConsolidados, evaluacionesPorPlano, notasLibro, driveDocs, selectedFrenteFilter, searchQuery]);
+
+  const metricasGlobales = useMemo(
+    () =>
+      calcularMetricasEmisionYAprobacion(planosConsolidados, notasLibro, {
+        totalPlanificados,
+        planificadosPorFrente,
+        frenteIds: ['LAT', 'Leales', 'Villa Quinteros', 'Bracho'],
+        matchFrenteFn: matchPlanoFrente,
+        driveDocs,
+      }),
+    [
+      planosConsolidados,
+      notasLibro,
+      driveDocs,
+      totalPlanificados,
+      planificadosPorFrente,
+    ]
+  );
+
+  const metricaActivaFrente =
+    selectedFrenteFilter !== 'TODOS'
+      ? metricasGlobales.porFrente[selectedFrenteFilter] || null
+      : null;
+  const resumenTieneElenco = metricaActivaFrente
+    ? metricaActivaFrente.tieneElencoMaestro
+    : metricasGlobales.tieneElencoMaestro;
+  const resumenEmitidosCount = metricaActivaFrente
+    ? metricaActivaFrente.emitidos
+    : metricasGlobales.totalEmitidos;
+  const resumenPlanificadosCount = metricaActivaFrente
+    ? metricaActivaFrente.planificados
+    : metricasGlobales.totalPlanificados;
+  const resumenPctEmision = metricaActivaFrente
+    ? String(metricaActivaFrente.pctEmision)
+    : metricasGlobales.pctEmisionGlobal;
+  const resumenPendientesElencoCount = metricaActivaFrente
+    ? metricaActivaFrente.pendientesEmision
+    : metricasGlobales.totalPendientesEmision;
 
   const conteosEstado = useMemo(() => {
     let aprobado = 0;
     let aprobadoConObs = 0;
     let enRevision = 0;
+    let pendienteEmision = 0;
     let conOrdenServicio = 0;
     for (const item of filtradosBase) {
-      if (item.evalInfo.esAprobadoDirecto) aprobado++;
-      else if (item.evalInfo.esAprobadoConObs) aprobadoConObs++;
-      else enRevision++;
+      if (item.evalInfo.esPendienteEmision) {
+        pendienteEmision++;
+      } else if (item.evalInfo.esAprobadoDirecto) {
+        aprobado++;
+      } else if (item.evalInfo.esAprobadoConObs) {
+        aprobadoConObs++;
+      } else {
+        enRevision++;
+      }
       if (item.evalInfo.ordenServicioAprobacion || item.evalInfo.ordenServicioCodigo) {
         conOrdenServicio++;
       }
     }
     return {
       todos: filtradosBase.length,
+      emitidosTotal: aprobado + aprobadoConObs + enRevision,
       aprobadosTodos: aprobado + aprobadoConObs,
       aprobado,
       aprobadoConObs,
       enRevision,
+      pendienteEmision,
       conOrdenServicio,
     };
   }, [filtradosBase]);
@@ -187,13 +242,15 @@ export const PlanosTab: React.FC = () => {
     return filtradosBase.filter(({ evalInfo }) => {
       switch (selectedEstadoPlanoFilter) {
         case 'aprobados_todos':
-          return evalInfo.esAprobadoOCondicional;
+          return evalInfo.esEmitido && evalInfo.esAprobadoOCondicional;
         case 'aprobado':
-          return evalInfo.esAprobadoDirecto;
+          return evalInfo.esEmitido && evalInfo.esAprobadoDirecto;
         case 'aprobado_con_observaciones':
-          return evalInfo.esAprobadoConObs;
+          return evalInfo.esEmitido && evalInfo.esAprobadoConObs;
         case 'en_revision':
-          return !evalInfo.esAprobadoOCondicional;
+          return evalInfo.esEmitido && !evalInfo.esAprobadoOCondicional;
+        case 'pendiente_emision':
+          return evalInfo.esPendienteEmision;
         case 'todos':
         default:
           return true;
@@ -323,11 +380,29 @@ export const PlanosTab: React.FC = () => {
     }
   };
 
+  const handleSincronizarElencos = async () => {
+    setSincronizandoElencos(true);
+    setSyncElencosError(null);
+    setSyncNotasAviso(null);
+    try {
+      const res = await sincronizarElencosDrive();
+      setSyncNotasAviso(
+        `Elenco Drive actualizado: ${res.totalEmitidos}/${res.totalPlanificados} emitidos (${res.totalPendientes} pendientes).`
+      );
+    } catch (err: any) {
+      setSyncElencosError(
+        err?.message || 'Error al leer Elencos desde Google Drive. Datos anteriores conservados.'
+      );
+    } finally {
+      setSincronizandoElencos(false);
+    }
+  };
+
   const filtrosEstadoLista: Array<{
     id: FiltroEstadoPlano;
     label: string;
     count: number;
-    tone: 'neutral' | 'allApproved' | 'approved' | 'obs' | 'pending';
+    tone: 'neutral' | 'allApproved' | 'approved' | 'obs' | 'pending' | 'unissued';
   }> = [
     { id: 'todos', label: 'Todos', count: conteosEstado.todos, tone: 'neutral' },
     {
@@ -344,11 +419,17 @@ export const PlanosTab: React.FC = () => {
       tone: 'obs',
     },
     { id: 'en_revision', label: 'En Revisión', count: conteosEstado.enRevision, tone: 'pending' },
+    {
+      id: 'pendiente_emision',
+      label: 'Pendientes de Emisión',
+      count: conteosEstado.pendienteEmision,
+      tone: 'unissued',
+    },
   ];
 
   const getFiltroEstadoClasses = (
     active: boolean,
-    tone: 'neutral' | 'allApproved' | 'approved' | 'obs' | 'pending'
+    tone: 'neutral' | 'allApproved' | 'approved' | 'obs' | 'pending' | 'unissued'
   ) => {
     if (!active) {
       return 'bg-slate-800/80 hover:bg-slate-700 text-slate-300 border border-slate-700/70';
@@ -360,6 +441,8 @@ export const PlanosTab: React.FC = () => {
         return 'bg-emerald-600 text-white border border-emerald-400 font-bold shadow-sm';
       case 'obs':
         return 'bg-amber-600 text-white border border-amber-400 font-bold shadow-sm';
+      case 'unissued':
+        return 'bg-rose-700 text-white border border-rose-400 font-bold shadow-sm';
       case 'pending':
         return 'bg-slate-600 text-white border border-slate-400 font-bold shadow-sm';
       default:
@@ -377,12 +460,15 @@ export const PlanosTab: React.FC = () => {
       revision: item.revision,
       proyecto: item.frente,
       estado: item.calificacionRaw,
+      emitido: true,
       fecha: item.fecha,
       ordenServicioCodigo: codTarget || item.ordenServicioCodigo,
       observacionesAprobacion: item.observacionTexto || undefined,
     };
     const evalEquiv: EvaluacionAprobacionPlano = {
       estado: item.estado,
+      esEmitido: true,
+      esPendienteEmision: false,
       esAprobadoDirecto: item.estado === 'aprobado',
       esAprobadoConObs: item.estado === 'aprobado_con_observaciones',
       esAprobadoOCondicional:
@@ -563,9 +649,15 @@ export const PlanosTab: React.FC = () => {
           })}
         </div>
 
-        {/* Barra de resumen rápido y sincronización de Órdenes de Servicio */}
+        {/* Barra de resumen rápido y sincronización de Elencos / Órdenes de Servicio */}
         <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-slate-800/80 text-[11px] text-slate-400">
           <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
+            <span className="inline-flex items-center gap-1 text-sky-300 font-semibold tabular-nums">
+              {resumenTieneElenco
+                ? `Emisión: ${resumenEmitidosCount}/${resumenPlanificadosCount} (${resumenPctEmision}%)`
+                : `Emitidos detectados: ${resumenEmitidosCount} (sincronizar Elenco Drive para total contractual)`}
+            </span>
+            <span className="text-slate-600">·</span>
             <span className="inline-flex items-center gap-1 text-emerald-300 font-medium tabular-nums">
               <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400" />
               {conteosEstado.aprobado} Aprobados (APC)
@@ -576,14 +668,32 @@ export const PlanosTab: React.FC = () => {
               {conteosEstado.aprobadoConObs} Aprobados c/ Observaciones
             </span>
             <span className="text-slate-600">·</span>
+            <span className="inline-flex items-center gap-1 text-rose-300 font-medium tabular-nums">
+              <Clock className="w-3.5 h-3.5 text-rose-400" />
+              {!searchQuery.trim() && resumenTieneElenco
+                ? `${resumenPendientesElencoCount} Pendientes de Emisión`
+                : `${conteosEstado.pendienteEmision} Pendientes de Emisión`}
+            </span>
+            <span className="text-slate-600">·</span>
             <span className="inline-flex items-center gap-1 text-sky-300 font-medium tabular-nums">
               <FileCheck2 className="w-3.5 h-3.5 text-sky-400" />
               {conteosEstado.conOrdenServicio} con Orden de Servicio vinculada
             </span>
           </div>
 
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
             {syncNotasAviso && <span className="text-[10px] text-sky-300">{syncNotasAviso}</span>}
+            {syncElencosError && <span className="text-[10px] text-rose-400">{syncElencosError}</span>}
+            <button
+              type="button"
+              onClick={handleSincronizarElencos}
+              disabled={sincronizandoElencos}
+              className="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-sky-900/50 border border-slate-700 text-sky-300 text-[11px] font-semibold inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-60 whitespace-nowrap"
+              title="Forzar lectura limpia desde Google Drive para discriminar planos emitidos vs pendientes"
+            >
+              <RefreshCw className={`w-3 h-3 ${sincronizandoElencos ? 'animate-spin' : ''}`} />
+              <span>{sincronizandoElencos ? 'Leyendo Elencos...' : 'Actualizar Elencos Drive'}</span>
+            </button>
             <button
               type="button"
               onClick={handleSincronizarNotasDrive}
@@ -752,7 +862,14 @@ export const PlanosTab: React.FC = () => {
                         </span>
                       )}
 
-                      {evalInfo.estado === 'en_revision' && (
+                      {evalInfo.estado === 'en_revision' && evalInfo.esPendienteEmision && (
+                        <span className="inline-flex items-center gap-1 text-[10px] font-semibold px-2 py-0.5 rounded-md bg-rose-950/70 text-rose-200 border border-rose-700/50 shrink-0">
+                          <Clock className="w-3 h-3 text-rose-300" />
+                          <span>Pendiente de Emisión</span>
+                        </span>
+                      )}
+
+                      {evalInfo.estado === 'en_revision' && !evalInfo.esPendienteEmision && (
                         <span className="inline-flex items-center gap-1 text-[10px] font-semibold px-2 py-0.5 rounded-md bg-slate-800 text-slate-300 border border-slate-700 shrink-0">
                           <Clock className="w-3 h-3 text-slate-400" />
                           <span>{item.estado || 'En Revisión'}</span>

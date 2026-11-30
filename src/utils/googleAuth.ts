@@ -10,6 +10,21 @@ import { auth } from '../firebase';
 export const DEFAULT_DRIVE_ROOT_FOLDER_ID = '1hRZXHfqmcFdhiHj2Fbx1IV9gCCVX7edw';
 export const DEFAULT_ELENCOS_FOLDER_ID = '1Dmg0tKE6glZR0EYrjujzD_iJCZJnljrj';
 export const DRIVE_READONLY_SCOPE = 'https://www.googleapis.com/auth/drive.readonly';
+export const GOOGLE_DRIVE_SCOPES: string[] = [
+  'https://www.googleapis.com/auth/drive.metadata.readonly',
+  'https://www.googleapis.com/auth/drive.readonly',
+  'https://www.googleapis.com/auth/drive.meet.readonly',
+  'https://www.googleapis.com/auth/drive.appdata',
+  'https://www.googleapis.com/auth/drive.scripts',
+  'https://www.googleapis.com/auth/drive.metadata',
+  'https://www.googleapis.com/auth/drive.install',
+  'https://www.googleapis.com/auth/drive.file',
+  'https://www.googleapis.com/auth/drive.activity',
+  'https://www.googleapis.com/auth/drive.activity.readonly',
+  'https://www.googleapis.com/auth/drive.apps.readonly',
+  'https://www.googleapis.com/auth/drive.photos.readonly',
+  'https://www.googleapis.com/auth/drive',
+];
 
 // Almacenamiento estricto SOLO EN MEMORIA para el access token OAuth (nunca en localStorage/sessionStorage)
 let cachedAccessToken: string | null = null;
@@ -17,10 +32,33 @@ let tokenExpiresAt = 0;
 let cachedAccountEmail: string | null = null;
 let cachedAccountName: string | null = null;
 let needsExplicitConsent = false;
+let driveNeedsReauth = false;
 let currentDriveExpiredNotice: string | null = null;
 
 const driveTokenListeners = new Set<(token: string | null) => void>();
 const driveExpiredNoticeListeners = new Set<(notice: string | null) => void>();
+const driveNeedsReauthListeners = new Set<(val: boolean) => void>();
+
+export function subscribeDriveNeedsReauth(cb: (val: boolean) => void): () => void {
+  driveNeedsReauthListeners.add(cb);
+  cb(driveNeedsReauth);
+  return () => {
+    driveNeedsReauthListeners.delete(cb);
+  };
+}
+
+export function setDriveNeedsReauth(val: boolean) {
+  driveNeedsReauth = val;
+  for (const cb of driveNeedsReauthListeners) {
+    try {
+      cb(val);
+    } catch {}
+  }
+}
+
+export function getDriveNeedsReauth(): boolean {
+  return driveNeedsReauth;
+}
 
 function notifyDriveTokenListeners(token: string | null) {
   for (const cb of driveTokenListeners) {
@@ -207,7 +245,9 @@ export async function signInWithGoogleDrive(options?: {
   const provider = new GoogleAuthProvider();
   const wantDriveScope = options?.includeDriveScope !== false;
   if (wantDriveScope) {
-    provider.addScope(DRIVE_READONLY_SCOPE);
+    for (const scope of GOOGLE_DRIVE_SCOPES) {
+      provider.addScope(scope);
+    }
   }
 
   const shouldConsent = Boolean(options?.forceConsent || (wantDriveScope && needsExplicitConsent));
@@ -259,7 +299,10 @@ export async function signInWithGoogleDrive(options?: {
  */
 export async function trySilentGoogleDriveRefresh(loginHint?: string): Promise<string | null> {
   const existing = getGoogleDriveAccessToken();
-  if (existing) return existing;
+  if (existing) {
+    setDriveNeedsReauth(false);
+    return existing;
+  }
 
   const user = auth.currentUser;
   const hasGoogleProvider = Boolean(
@@ -275,11 +318,14 @@ export async function trySilentGoogleDriveRefresh(loginHint?: string): Promise<s
       includeDriveScope: true,
       loginHint: loginHint || cachedAccountEmail || user.email || undefined,
     });
-    return res.accessToken;
+    if (res.accessToken) {
+      setDriveNeedsReauth(false);
+      return res.accessToken;
+    }
+    setDriveNeedsReauth(true);
+    return null;
   } catch {
-    notifyDriveExpiredNoticeListeners(
-      'El acceso temporal a Google Drive venció, pero tu sesión sigue activa. Presiona «Conectar / Renovar Drive» cuando quieras acceder a archivos de Drive.'
-    );
+    setDriveNeedsReauth(true);
     return null;
   }
 }
@@ -287,7 +333,10 @@ export async function trySilentGoogleDriveRefresh(loginHint?: string): Promise<s
 export async function ensureGoogleDriveAccessToken(forceConsent = false): Promise<string> {
   if (!forceConsent) {
     const current = getGoogleDriveAccessToken();
-    if (current) return current;
+    if (current) {
+      setDriveNeedsReauth(false);
+      return current;
+    }
   }
 
   // Un único popup directo en la cadena síncrona del clic: encadenar un segundo popup en catch() dispara auth/popup-blocked.
@@ -298,15 +347,18 @@ export async function ensureGoogleDriveAccessToken(forceConsent = false): Promis
     });
     if (!res.accessToken) {
       needsExplicitConsent = true;
+      setDriveNeedsReauth(true);
       throw new Error(
         'No se recibió el permiso de lectura de Google Drive. Vuelve a iniciar sesión y acepta la casilla de Google Drive.'
       );
     }
+    setDriveNeedsReauth(false);
     return res.accessToken;
   } catch (err: any) {
+    setDriveNeedsReauth(true);
     if (auth.currentUser && esErrorPopupBloqueado(err)) {
       notifyDriveExpiredNoticeListeners(
-        'Tu sesión sigue activa, pero el acceso temporal a Google Drive requiere reautorización. Haz clic en «Renovar Drive».'
+        'Tu sesión sigue activa, pero el acceso temporal a Google Drive requiere reautorización. Haz clic en «Reautorizar Drive».'
       );
     }
     throw err;
@@ -315,15 +367,36 @@ export async function ensureGoogleDriveAccessToken(forceConsent = false): Promis
 
 /**
  * Ejecuta una operación contra Google Drive y, si falla por token expirado/HTTP 401 o falta de alcance (403),
- * limpia solo el token en memoria de Drive (sin cerrar Firebase Auth), intenta renovarlo y emite aviso discreto si requiere clic manual.
+ * intenta renovación silenciosa primero. Si requiere consentimiento interactivo (o es ejecución en segundo plano),
+ * marca driveNeedsReauth = true sin intentar abrir popups automáticos.
  */
 export async function runWithDriveToken<T>(
   fn: (token: string) => Promise<T>,
-  initialToken?: string
+  initialToken?: string,
+  isBackground = false
 ): Promise<T> {
-  const firstToken = initialToken || (await ensureGoogleDriveAccessToken(false));
+  const firstToken = initialToken || getGoogleDriveAccessToken();
+  if (!firstToken && isBackground) {
+    const silent = await trySilentGoogleDriveRefresh();
+    if (silent) {
+      return await fn(silent);
+    }
+    setDriveNeedsReauth(true);
+    const bgErr = new Error('Token de Google Drive expirado en segundo plano (requiere reautorización).');
+    (bgErr as any).code = 'auth/drive-needs-reauth';
+    throw bgErr;
+  }
+
+  const tokenToUse = firstToken || (isBackground ? null : await ensureGoogleDriveAccessToken(false));
+  if (!tokenToUse) {
+    setDriveNeedsReauth(true);
+    const bgErr = new Error('No hay token activo de Google Drive.');
+    (bgErr as any).code = 'auth/drive-needs-reauth';
+    throw bgErr;
+  }
+
   try {
-    return await fn(firstToken);
+    return await fn(tokenToUse);
   } catch (err: any) {
     if (!esErrorPermisoOAuthDrive(err)) {
       throw err;
@@ -337,12 +410,22 @@ export async function runWithDriveToken<T>(
     const hintEmail = cachedAccountEmail || auth.currentUser?.email || undefined;
     clearGoogleDriveAccessToken();
 
-    // Si es expiración simple (no falta de scope), probar renovación silenciosa primero
-    if (!isScopeIssue) {
-      const silentToken = await trySilentGoogleDriveRefresh(hintEmail);
-      if (silentToken) {
-        return await fn(silentToken);
-      }
+    // Intentar renovación silenciosa primero sin popup
+    const silentToken = await trySilentGoogleDriveRefresh(hintEmail);
+    if (silentToken) {
+      setDriveNeedsReauth(false);
+      return await fn(silentToken);
+    }
+
+    // Si es lectura automática en segundo plano (o navegador bloquea popup / sin gesto de usuario), marcar driveNeedsReauth = true sin popup
+    if (isBackground || esErrorPopupBloqueado(err) || !(navigator as any).userActivation?.hasActivated) {
+      setDriveNeedsReauth(true);
+      notifyDriveExpiredNoticeListeners(
+        'El acceso temporal a Google Drive expiró en segundo plano y requiere reautorización interactiva. Haz clic en «Reautorizar Drive».'
+      );
+      const bgErr = new Error('Token de Google Drive expirado en segundo plano. Requiere reautorización manual.');
+      (bgErr as any).code = 'auth/drive-needs-reauth';
+      throw bgErr;
     }
 
     try {
@@ -352,18 +435,21 @@ export async function runWithDriveToken<T>(
         loginHint: hintEmail,
       });
       if (!retryRes.accessToken) {
+        setDriveNeedsReauth(true);
         throw err;
       }
+      setDriveNeedsReauth(false);
       return await fn(retryRes.accessToken);
     } catch (popupErr: any) {
+      setDriveNeedsReauth(true);
       if (auth.currentUser) {
         notifyDriveExpiredNoticeListeners(
-          'Tu sesión en la app sigue activa, pero el permiso de Google Drive expiró y requiere renovación manual («Renovar Drive»).'
+          'Tu sesión en la app sigue activa, pero el permiso de Google Drive expiró y requiere renovación manual («Reautorizar Drive»).'
         );
       }
-      if (esErrorPopupBloqueado(popupErr)) {
+      if (esErrorPopupBloqueado(popupErr) || !(navigator as any).userActivation?.hasActivated) {
         const out = new Error(
-          'Tu sesión de Google Drive venció o faltan permisos y el navegador bloqueó el popup automático (auth/popup-blocked). Presiona «Conectar / Reautorizar Drive» nuevamente.'
+          'Tu sesión de Google Drive venció y el navegador bloqueó el popup automático (auth/popup-blocked). Presiona «Reautorizar Drive».'
         ) as Error & { code?: string };
         out.code = 'auth/popup-blocked';
         throw out;

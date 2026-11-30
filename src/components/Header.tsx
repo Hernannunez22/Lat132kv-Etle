@@ -20,6 +20,8 @@ export const Header: React.FC = () => {
     activeTab,
     setActiveTab,
     connectionStatus,
+    firestoreConnectionState,
+    reintentarConexionFirestore,
     cloudSyncStatus,
     cloudUserEmail,
     reintentarConexionNube,
@@ -28,10 +30,13 @@ export const Header: React.FC = () => {
     setIsSettingsOpen,
     pliegosReales,
     setIsPliegosModalOpen,
+    elencosMeta,
+    hasDriveToken,
   } = useApp();
 
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [retryingSync, setRetryingSync] = useState(false);
+  const [retryingFirestore, setRetryingFirestore] = useState(false);
 
   const handleAbrirSync = () => {
     setIsSettingsOpen(true);
@@ -68,6 +73,24 @@ export const Header: React.FC = () => {
 
   const isPendingState =
     cloudSyncStatus === 'verificacion-pendiente' || cloudSyncStatus === 'acceso-pendiente';
+  const isDirectDriveActive =
+    hasDriveToken ||
+    Boolean(elencosMeta?.ultimaSincronizacion) ||
+    connectionStatus.includes('Drive');
+  const isFirestoreOffline =
+    !isDirectDriveActive &&
+    (firestoreConnectionState.status === 'offline' ||
+      firestoreConnectionState.status === 'cache' ||
+      firestoreConnectionState.fromCache);
+
+  const handleReintentarFirestore = async () => {
+    setRetryingFirestore(true);
+    try {
+      await reintentarConexionFirestore();
+    } finally {
+      setRetryingFirestore(false);
+    }
+  };
 
   return (
     <header className="bg-[#0f172a]/95 border-b border-slate-800/80 px-3 py-2.5 md:px-6 lg:px-8 md:py-3.5 shrink-0 z-40 backdrop-blur-xl relative">
@@ -85,7 +108,7 @@ export const Header: React.FC = () => {
                 </h1>
                 <span
                   className={`px-2 py-0.5 rounded-full text-[10px] font-mono font-bold border inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 ${
-                    isPendingState
+                    isFirestoreOffline || isPendingState
                       ? 'bg-amber-500/15 text-amber-300 border-amber-500/30'
                       : cloudSyncStatus === 'sincronizado'
                       ? 'bg-emerald-500/10 text-emerald-400 border-emerald-500/20'
@@ -94,7 +117,7 @@ export const Header: React.FC = () => {
                 >
                   <span
                     className={`w-1.5 h-1.5 rounded-full ${
-                      isPendingState
+                      isFirestoreOffline || isPendingState
                         ? 'bg-amber-400 animate-pulse'
                         : cloudSyncStatus === 'sincronizado'
                         ? `bg-emerald-400 ${isSyncing ? 'animate-ping' : 'animate-pulse'}`
@@ -307,6 +330,30 @@ export const Header: React.FC = () => {
               Opciones
             </button>
           </div>
+        </div>
+      )}
+
+      {/* Aviso explícito cuando Firestore está desconectado o sirviendo caché offline */}
+      {isFirestoreOffline && (
+        <div className="mt-2 rounded-xl bg-rose-950/55 border border-rose-500/45 px-3 py-1.5 flex flex-wrap items-center justify-between gap-2 text-[11px] text-rose-100">
+          <div className="flex items-center gap-2 min-w-0">
+            <CloudOff className="w-3.5 h-3.5 text-rose-400 shrink-0" />
+            <span className="truncate">
+              {firestoreConnectionState.status === 'offline'
+                ? 'Cloud Firestore sin respuesta del servidor — Guardado en la nube bloqueado para evitar sobrescrituras.'
+                : 'Firestore operando desde caché offline — Guardado automático bloqueado hasta confirmar conexión real.'}
+              {firestoreConnectionState.lastError ? ` (${firestoreConnectionState.lastError})` : ''}
+            </span>
+          </div>
+          <button
+            type="button"
+            disabled={retryingFirestore}
+            onClick={handleReintentarFirestore}
+            className="px-2.5 py-1 rounded-lg bg-rose-600 hover:bg-rose-500 text-white text-[10px] font-bold cursor-pointer disabled:opacity-60 inline-flex items-center gap-1 shrink-0"
+          >
+            <RefreshCw className={`w-3 h-3 ${retryingFirestore ? 'animate-spin' : ''}`} />
+            <span>{retryingFirestore ? 'Reconectando...' : 'Reconectar Firestore'}</span>
+          </button>
         </div>
       )}
 

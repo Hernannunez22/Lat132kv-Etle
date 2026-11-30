@@ -5,6 +5,10 @@ import type {
   NotaLibro,
   Plano,
 } from '../types';
+import {
+  PLANIFICADOS_POR_FRENTE_CONTRATO,
+  TOTAL_PLANIFICADOS_CONTRATO_GLOBAL,
+} from '../data/initialData';
 
 export interface ArchivoPlanoDriveIndex {
   codigoNorm: string;
@@ -16,6 +20,8 @@ export interface ArchivoPlanoDriveIndex {
 
 export interface EvaluacionAprobacionPlano {
   estado: EstadoAprobacionPlano;
+  esEmitido: boolean;
+  esPendienteEmision: boolean;
   esAprobadoDirecto: boolean;
   esAprobadoConObs: boolean;
   esAprobadoOCondicional: boolean;
@@ -61,8 +67,22 @@ export function baseCodigoPlano(codigo: string): string {
   const clean = normalizarCodigoKey(codigo);
   return (
     clean
-      .replace(/[-_\s]*(?:REV|R)?[-_\s]*(?:EO|E0|APC)$/i, '')
+      .replace(/(?<=\d{2,})[-_\s]+(?:REV\.?|R)[-_\s.]*(?:EO|E0|APC|[A-Z0-9]{1,3})$/i, '')
+      .replace(/(?<=\d{2,})[-_\s]+(?:EO|E0|APC|[A-Z]|0)$/i, '')
+      .replace(/(?<=\d{2,})(?:EO|E0|APC|[A-Z])$/i, '')
       .trim() || clean
+  );
+}
+
+export function esEstadoPendienteEmision(plano: Plano | null | undefined): boolean {
+  if (!plano) return true;
+  if (plano.emitido === false) return true;
+  const estNorm = normalizarTextoPlano(plano.estado || '');
+  if (!estNorm && !plano.selloApc && !plano.ordenServicioCodigo) {
+    return true;
+  }
+  return /pendiente\s+de\s+emisi|sin\s+emitir|no\s+emitido|a\s+emitir|por\s+emitir|en\s+elaboracion|en\s+confeccion|en\s+diseno|sin\s+presentar|programad|planificad|anulado|cancelado/.test(
+    estNorm
   );
 }
 
@@ -93,28 +113,39 @@ export function buildDriveViewUrl(urlOrId?: string): string | null {
   return fileId ? `https://drive.google.com/file/d/${encodeURIComponent(fileId)}/view` : null;
 }
 
+const esOrdenServicioCache = new WeakMap<NotaLibro, boolean>();
+const esArchivoPlanoCache = new WeakMap<NotaLibro, boolean>();
+const displayOsCache = new WeakMap<NotaLibro, string | null>();
+const fechaDocMsCache = new WeakMap<NotaLibro, number>();
+const calificacionesNotaCache = new WeakMap<NotaLibro, CalificacionDocumentoOS[]>();
+
 export function esOrdenDeServicioNota(nota: NotaLibro): boolean {
   if (!nota) return false;
+  const cached = esOrdenServicioCache.get(nota);
+  if (cached !== undefined) return cached;
+
   const archivo = String(nota.nombreArchivo || '').trim();
-  if (/\bmodelo\b/i.test(archivo)) return false;
-  // Excluir archivos PDF de planos individuales adjuntos
-  if (/^(?:ET|L-EB-VQ|T\d{4}|OP\s+\d+|PDTG|3EL2|3EX5|GT\s+S|00139100)[-_ ]/i.test(archivo)) {
-    return false;
+  let result = false;
+  if (!/\bmodelo\b/i.test(archivo) && !/^(?:ET|L-EB-VQ|T\d{4}|OP\s+\d+|PDTG|3EL2|3EX5|GT\s+S|00139100)[-_ ]/i.test(archivo)) {
+    if (nota.tipoNota === 'Orden de Servicio') {
+      result = true;
+    } else {
+      const rutaNorm = normalizarTextoPlano(nota.driveRuta || '');
+      if (rutaNorm.includes('ordenes de servicio') || rutaNorm.includes('orden de servicio')) {
+        result = true;
+      } else {
+        const cod = String(nota.codigo || '').trim();
+        if (/^(?:LIB[-_])?(?:Nota[-_\s]*)?OS[-_\s]/i.test(cod) || /^(?:COMTC2|Nota[-_\s]*OS|OS)[-_\s]/i.test(archivo)) {
+          result = true;
+        } else {
+          const titNorm = normalizarTextoPlano(`${nota.titulo || ''} ${archivo}`);
+          result = titNorm.includes('orden de servicio');
+        }
+      }
+    }
   }
-
-  if (nota.tipoNota === 'Orden de Servicio') return true;
-
-  const rutaNorm = normalizarTextoPlano(nota.driveRuta || '');
-  if (rutaNorm.includes('ordenes de servicio') || rutaNorm.includes('orden de servicio')) {
-    return true;
-  }
-
-  const cod = String(nota.codigo || '').trim();
-  if (/^(?:LIB[-_])?(?:Nota[-_\s]*)?OS[-_\s]/i.test(cod)) return true;
-  if (/^(?:COMTC2|Nota[-_\s]*OS|OS)[-_\s]/i.test(archivo)) return true;
-
-  const titNorm = normalizarTextoPlano(`${nota.titulo || ''} ${archivo}`);
-  return titNorm.includes('orden de servicio');
+  esOrdenServicioCache.set(nota, result);
+  return result;
 }
 
 export function obtenerCodigoDisplayOS(
@@ -123,26 +154,38 @@ export function obtenerCodigoDisplayOS(
 ): string | null {
   if (!nota) return (fallback && fallback.trim()) || null;
 
-  const archivo = String(nota.nombreArchivo || '').trim();
-  const header = String(nota.contenidoTexto || '').slice(0, 750).split(/Nota Originante/i)[0] || '';
+  let baseResolved = displayOsCache.get(nota);
+  if (baseResolved === undefined) {
+    const archivo = String(nota.nombreArchivo || '').trim();
+    const header = String(nota.contenidoTexto || '').slice(0, 750).split(/Nota Originante/i)[0] || '';
 
-  // Preferir el código oficial completo del encabezado (ej: COMTC2-TU1-0011 cuando el archivo dice COMTC2-TU1-011)
-  const headerComtc = header.match(/\b(COM(?:TC|CT)2[-_]TU1[-_]\d{3,5})\b/i);
-  if (headerComtc?.[1]) return headerComtc[1].toUpperCase().replace(/_/g, '-');
+    const headerComtc = header.match(/\b(COM(?:TC|CT)2[-_]TU1[-_]\d{3,5})\b/i);
+    if (headerComtc?.[1]) {
+      baseResolved = headerComtc[1].toUpperCase().replace(/_/g, '-');
+    } else {
+      const headerOs = header.match(/\b(OS[-_](?:UT|UTE)[-_][A-Z]+[-_]\d{3,6})\b/i);
+      if (headerOs?.[1]) {
+        baseResolved = headerOs[1].toUpperCase().replace(/_/g, '-');
+      } else {
+        const archComtc = archivo.match(/\b(COM(?:TC|CT)2[-_]TU1[-_]\d{2,5})\b/i);
+        if (archComtc?.[1]) {
+          baseResolved = archComtc[1].toUpperCase().replace(/_/g, '-');
+        } else {
+          const archOs = archivo.match(/\b(OS[-_](?:UT|UTE)[-_][A-Z]+[-_]\d{2,6})\b/i);
+          if (archOs?.[1]) {
+            baseResolved = archOs[1].toUpperCase().replace(/_/g, '-');
+          } else {
+            const cod = String(nota.codigo || '').trim();
+            baseResolved = cod || null;
+          }
+        }
+      }
+    }
+    displayOsCache.set(nota, baseResolved);
+  }
 
-  const headerOs = header.match(/\b(OS[-_](?:UT|UTE)[-_][A-Z]+[-_]\d{3,6})\b/i);
-  if (headerOs?.[1]) return headerOs[1].toUpperCase().replace(/_/g, '-');
-
-  const archComtc = archivo.match(/\b(COM(?:TC|CT)2[-_]TU1[-_]\d{2,5})\b/i);
-  if (archComtc?.[1]) return archComtc[1].toUpperCase().replace(/_/g, '-');
-
-  const archOs = archivo.match(/\b(OS[-_](?:UT|UTE)[-_][A-Z]+[-_]\d{2,6})\b/i);
-  if (archOs?.[1]) return archOs[1].toUpperCase().replace(/_/g, '-');
-
-  const cod = String(nota.codigo || '').trim();
-  if (cod && !/^LIB[-_]/i.test(cod)) return cod;
-
-  return cod || (fallback && fallback.trim()) || null;
+  if (baseResolved && !/^LIB[-_]/i.test(baseResolved)) return baseResolved;
+  return baseResolved || (fallback && fallback.trim()) || null;
 }
 
 const MESES_ES: Record<string, string> = {
@@ -162,6 +205,10 @@ const MESES_ES: Record<string, string> = {
 };
 
 function parseFechaDocumentoMs(nota: NotaLibro): number {
+  const cached = fechaDocMsCache.get(nota);
+  if (cached !== undefined) return cached;
+
+  let msResult = 0;
   const header = String(nota.contenidoTexto || '').slice(0, 450);
   const mEs = normalizarTextoPlano(header).match(
     /(\d{1,2})\s+de\s+([a-z]+)\s+de\s+(\d{4})/
@@ -171,20 +218,23 @@ function parseFechaDocumentoMs(nota: NotaLibro): number {
     if (mes) {
       const iso = `${mEs[3]}-${mes}-${mEs[1].padStart(2, '0')}T00:00:00Z`;
       const ms = Date.parse(iso);
-      if (Number.isFinite(ms)) return ms;
+      if (Number.isFinite(ms)) msResult = ms;
     }
   }
-  const mSlash = header.match(/\b(\d{1,2})\/(\d{1,2})\/(\d{4})\b/);
-  if (mSlash) {
-    const iso = `${mSlash[3]}-${mSlash[2].padStart(2, '0')}-${mSlash[1].padStart(2, '0')}T00:00:00Z`;
-    const ms = Date.parse(iso);
-    if (Number.isFinite(ms)) return ms;
+  if (!msResult) {
+    const mSlash = header.match(/\b(\d{1,2})\/(\d{1,2})\/(\d{4})\b/);
+    if (mSlash) {
+      const iso = `${mSlash[3]}-${mSlash[2].padStart(2, '0')}-${mSlash[1].padStart(2, '0')}T00:00:00Z`;
+      const ms = Date.parse(iso);
+      if (Number.isFinite(ms)) msResult = ms;
+    }
   }
-  if (nota.fecha) {
+  if (!msResult && nota.fecha) {
     const ms = Date.parse(`${String(nota.fecha).slice(0, 10)}T00:00:00Z`);
-    if (Number.isFinite(ms)) return ms;
+    if (Number.isFinite(ms)) msResult = ms;
   }
-  return 0;
+  fechaDocMsCache.set(nota, msResult);
+  return msResult;
 }
 
 function compararNotasMasRecientes(a: NotaLibro, b: NotaLibro): number {
@@ -192,7 +242,6 @@ function compararNotasMasRecientes(a: NotaLibro, b: NotaLibro): number {
   const mb = parseFechaDocumentoMs(b);
   if (mb !== ma) return mb - ma;
 
-  // Preferir la copia dentro de la carpeta oficial de ORDENES DE SERVICIO (LP)
   const aOficial = normalizarTextoPlano(a.driveRuta || '').includes('ordenes de servicio (lp)') ? 1 : 0;
   const bOficial = normalizarTextoPlano(b.driveRuta || '').includes('ordenes de servicio (lp)') ? 1 : 0;
   if (bOficial !== aOficial) return bOficial - aOficial;
@@ -301,8 +350,15 @@ function parseFilaTablaCalificacion(rowText: string): CalificacionDocumentoOS | 
 }
 
 export function extraerCalificacionesDeNota(nota: NotaLibro): CalificacionDocumentoOS[] {
+  if (!nota) return [];
+  const cached = calificacionesNotaCache.get(nota);
+  if (cached) return cached;
+
   const texto = String(nota?.contenidoTexto || '');
-  if (!texto) return [];
+  if (!texto) {
+    calificacionesNotaCache.set(nota, []);
+    return [];
+  }
 
   const resultados: CalificacionDocumentoOS[] = [];
   const lineas = texto
@@ -333,14 +389,12 @@ export function extraerCalificacionesDeNota(nota: NotaLibro): CalificacionDocume
         break;
       }
 
-      // Unir líneas partidas cuando el renglón anterior quedó en "... Aprobado con" o descripción larga
       if (buffer) {
         buffer = `${buffer} ${l}`.replace(/\s+/g, ' ').trim();
       } else {
         buffer = l;
       }
 
-      // No cerrar fila si termina exactamente en "Aprobado con" porque la siguiente línea dice "observaciones"
       const endsWithPartialCon = /\baprobado\s+con$/i.test(buffer);
       if (!endsWithPartialCon && CALIFICACION_FIN_RX.test(buffer)) {
         const parsed = parseFilaTablaCalificacion(buffer);
@@ -370,6 +424,7 @@ export function extraerCalificacionesDeNota(nota: NotaLibro): CalificacionDocume
     }
   }
 
+  calificacionesNotaCache.set(nota, resultados);
   return resultados;
 }
 
@@ -575,19 +630,28 @@ export function extraerFragmentosPlanoDeNota(nota: NotaLibro, codigoPlano: strin
  */
 export function esArchivoDePlanoNota(nota: NotaLibro | null | undefined): boolean {
   if (!nota) return false;
-  if (esOrdenDeServicioNota(nota)) return false;
+  const cached = esArchivoPlanoCache.get(nota);
+  if (cached !== undefined) return cached;
 
-  const archivo = String(nota.nombreArchivo || '').trim();
-  const cod = String(nota.codigo || '').trim();
-
-  if (/^(?:COMTC2|COMCT2|NP|OS|Nota)[-_ ]/i.test(archivo)) return false;
-  if (/^(?:LIB[-_])?(?:COMTC2|COMCT2|NP|OS|Nota)/i.test(cod)) return false;
-
-  if (/^(?:ET|L-EB-VQ)[-_]/i.test(archivo)) return true;
-  if (/^ET\s+VQ\s*-\s*Planta/i.test(archivo)) return true;
-  if (/^(?:LIB[-_])?(?:ET|L-EB-VQ)[-_]/i.test(cod)) return true;
-
-  return false;
+  let result = false;
+  if (!esOrdenDeServicioNota(nota)) {
+    const archivo = String(nota.nombreArchivo || '').trim();
+    const cod = String(nota.codigo || '').trim();
+    if (
+      !/^(?:COMTC2|COMCT2|NP|OS|Nota)[-_ ]/i.test(archivo) &&
+      !/^(?:LIB[-_])?(?:COMTC2|COMCT2|NP|OS|Nota)/i.test(cod)
+    ) {
+      if (
+        /^(?:ET|L-EB-VQ)[-_]/i.test(archivo) ||
+        /^ET\s+VQ\s*-\s*Planta/i.test(archivo) ||
+        /^(?:LIB[-_])?(?:ET|L-EB-VQ)[-_]/i.test(cod)
+      ) {
+        result = true;
+      }
+    }
+  }
+  esArchivoPlanoCache.set(nota, result);
+  return result;
 }
 
 function extraerRevisionDeNombreArchivo(fileName: string, matchedCode: string): string {
@@ -624,35 +688,71 @@ export function seleccionarArchivoPlano(
   revisionPreferida?: string
 ): ArchivoPlanoDriveIndex | null {
   if (!lista || lista.length === 0) return null;
-  const ordenados = [...lista].sort(
-    (a, b) => puntajeArchivoPlano(b, revisionPreferida) - puntajeArchivoPlano(a, revisionPreferida)
-  );
-  return ordenados[0] || null;
+  if (lista.length === 1) return lista[0];
+  let best = lista[0];
+  let bestScore = puntajeArchivoPlano(best, revisionPreferida);
+  for (let i = 1; i < lista.length; i++) {
+    const sc = puntajeArchivoPlano(lista[i], revisionPreferida);
+    if (sc > bestScore) {
+      best = lista[i];
+      bestScore = sc;
+    }
+  }
+  return best;
 }
 
+export interface DriveDocIndexable {
+  driveFileId?: string;
+  nombre?: string;
+  driveUrl?: string;
+}
+
+const EMPTY_NOTAS_KEY: NotaLibro[] = [];
+const EMPTY_DRIVE_DOCS_KEY: DriveDocIndexable[] = [];
+const archivosIndexCache = new WeakMap<
+  NotaLibro[],
+  WeakMap<DriveDocIndexable[], Map<string, ArchivoPlanoDriveIndex[]>>
+>();
+
 export function indexarArchivosPlanosPorCodigo(
-  notasLibro: NotaLibro[]
+  notasLibro: NotaLibro[],
+  driveDocs?: DriveDocIndexable[]
 ): Map<string, ArchivoPlanoDriveIndex[]> {
+  const notasKey = Array.isArray(notasLibro) ? notasLibro : EMPTY_NOTAS_KEY;
+  const docsKey = Array.isArray(driveDocs) && driveDocs.length > 0 ? driveDocs : EMPTY_DRIVE_DOCS_KEY;
+
+  let byDocs = archivosIndexCache.get(notasKey);
+  if (byDocs) {
+    const cached = byDocs.get(docsKey);
+    if (cached) return cached;
+  } else {
+    byDocs = new WeakMap();
+    archivosIndexCache.set(notasKey, byDocs);
+  }
+
   const index = new Map<string, ArchivoPlanoDriveIndex[]>();
-  if (!Array.isArray(notasLibro)) return index;
 
-  for (const n of notasLibro) {
-    const fileId = extractDriveFileId(n.driveFileId || n.driveUrl);
-    const fileName = String(n.nombreArchivo || '').trim();
-    if (!fileId || !fileName) continue;
-    if (/^(?:COMTC2|COMCT2|OS-|Nota\s+OS|NP-|MODELO)/i.test(fileName)) continue;
+  const registrar = (rawIdOrUrl: string | undefined, rawName: string | undefined, rawUrl?: string) => {
+    const fileId = extractDriveFileId(rawIdOrUrl || rawUrl);
+    const fileName = String(rawName || '').trim();
+    if (!fileId || !fileName) return;
+    if (/\b(?:no enviar|borrador|modelo)\b/i.test(fileName)) return;
+    if (/^(?:COMTC2|COMCT2|OS-|Nota\s+OS|NP-|MODELO)/i.test(fileName)) return;
 
-    // Extraer código de plano del nombre del archivo (ej. "ET-VQ-OC-PL-508_EO Canales...pdf")
-    const mStd = fileName.match(/^((?:ET|L-EB-VQ)-[A-Z]+-[A-Z]+-[A-Z]+-\d{3})/i);
+    const cleanName = fileName
+      .replace(/\bL[\s_]+EB[\s_]+VQ\b/gi, 'L-EB-VQ')
+      .replace(/\bET[\s_]+(LE|VQ|BR|EB)\b/gi, 'ET-$1');
+
+    const mStd = cleanName.match(/^((?:ET|L-EB-VQ|LAT)-[A-Z0-9]+-[A-Z0-9]+-[A-Z0-9]+-\d{2,4})/i);
     const mGen = !mStd
-      ? fileName.match(/^((?:ET|L-EB-VQ)-[A-Z0-9-]+?)(?:[-_\s]+(?:EO|E0|APC|REV))/i)
+      ? cleanName.match(/^((?:ET|L-EB-VQ|LAT)-[A-Z0-9-]+?)(?:[-_\s]+(?:EO|E0|APC|REV))/i)
       : null;
     const rawCode = (mStd?.[1] || mGen?.[1] || '').trim();
-    if (!rawCode) continue;
+    if (!rawCode) return;
 
     const codigoNorm = normalizarCodigoKey(rawCode);
-    const revision = extraerRevisionDeNombreArchivo(fileName, rawCode);
-    const driveUrl = n.driveUrl || buildDriveViewUrl(fileId) || '';
+    const revision = extraerRevisionDeNombreArchivo(cleanName, rawCode);
+    const driveUrl = rawUrl || buildDriveViewUrl(fileId) || '';
 
     const lista = index.get(codigoNorm) || [];
     if (!lista.some(item => item.driveFileId === fileId)) {
@@ -665,15 +765,28 @@ export function indexarArchivosPlanosPorCodigo(
       });
       index.set(codigoNorm, lista);
     }
+  };
+
+  if (Array.isArray(notasLibro)) {
+    for (const n of notasLibro) {
+      registrar(n.driveFileId || n.driveUrl, n.nombreArchivo, n.driveUrl);
+    }
+  }
+  if (Array.isArray(driveDocs)) {
+    for (const d of driveDocs) {
+      registrar(d.driveFileId || d.driveUrl, d.nombre, d.driveUrl);
+    }
   }
 
+  byDocs.set(docsKey, index);
   return index;
 }
 
 export function indexarPdfsPlanosEnNotas(
-  notasLibro: NotaLibro[]
+  notasLibro: NotaLibro[],
+  driveDocs?: DriveDocIndexable[]
 ): Map<string, ArchivoPlanoDriveIndex> {
-  const porCodigo = indexarArchivosPlanosPorCodigo(notasLibro);
+  const porCodigo = indexarArchivosPlanosPorCodigo(notasLibro, driveDocs);
   const index = new Map<string, ArchivoPlanoDriveIndex>();
   for (const [key, lista] of porCodigo.entries()) {
     const mejor = seleccionarArchivoPlano(lista);
@@ -820,45 +933,14 @@ function extraerCodigoNotaOriginanteTexto(os: NotaLibro | null | undefined): str
   return mOrig?.[1] ? mOrig[1].toUpperCase().replace(/_/g, '-') : null;
 }
 
-function buscarNotaOriginante(os: NotaLibro, notasLibro: NotaLibro[]): NotaLibro | null {
-  const osDisplay = normalizarCodigoKey(obtenerCodigoDisplayOS(os, os.codigo) || '').replace(/\s+/g, '');
-  const origTexto = extraerCodigoNotaOriginanteTexto(os);
-  const candidatos = [
-    origTexto,
-    ...(Array.isArray(os.respondeANotas) ? os.respondeANotas : []),
-    ...(Array.isArray(os.referenciasNotas) ? os.referenciasNotas : []),
-  ]
-    .map(c => normalizarCodigoKey(c || '').replace(/\s+/g, ''))
-    .filter(c => c.length >= 6 && c !== osDisplay);
-
-  if (candidatos.length === 0) return null;
-
-  for (const cand of candidatos) {
-    const match = notasLibro.find(n => {
-      if (n.id === os.id) return false;
-      if (esOrdenDeServicioNota(n) || esArchivoDePlanoNota(n)) return false;
-      const nDisplay = normalizarCodigoKey(obtenerCodigoDisplayOS(n, n.codigo) || '').replace(/\s+/g, '');
-      if (osDisplay && nDisplay === osDisplay) return false;
-
-      const ownHeader = String(n.contenidoTexto || '')
-        .slice(0, 600)
-        .split(/Nota\s+(?:Originante|Antecedente)/i)[0];
-      const haystack = normalizarCodigoKey(
-        `${n.nombreArchivo || ''} ${n.codigo || ''} ${ownHeader}`
-      ).replace(/\s+/g, '');
-      return haystack.includes(cand);
-    });
-    if (match) return match;
-  }
-  return null;
-}
-
 function extraerDriveCarpetaUrl(texto: string): string | null {
   const m = String(texto || '').match(
     /https:\/\/drive\.google\.com\/drive\/folders\/[a-zA-Z0-9_-]+(?:\?[^\s)>\]]*)?/i
   );
   return m ? m[0] : null;
 }
+
+const equipamientoAprobadoCache = new WeakMap<NotaLibro[], EquipamientoAprobadoItem[]>();
 
 /**
  * Extrae las calificaciones de equipamiento principal (seccionadores, descargadores,
@@ -869,11 +951,11 @@ export function extraerEquipamientoAprobado(
   notasLibro: NotaLibro[]
 ): EquipamientoAprobadoItem[] {
   if (!Array.isArray(notasLibro) || notasLibro.length === 0) return [];
+  const cached = equipamientoAprobadoCache.get(notasLibro);
+  if (cached) return cached;
 
-  const ordenes = notasLibro
-    .filter(esOrdenDeServicioNota)
-    .sort(compararNotasMasRecientes);
-
+  const ctx = getPreparedNotasContext(notasLibro);
+  const ordenes = ctx.ordenesSorted;
   const vistos = new Map<string, EquipamientoAprobadoItem>();
 
   for (const os of ordenes) {
@@ -881,7 +963,7 @@ export function extraerEquipamientoAprobado(
     if (califs.length === 0) continue;
 
     const osCodDisplay = obtenerCodigoDisplayOS(os) || os.codigo;
-    const notaOrig = buscarNotaOriginante(os, notasLibro);
+    const notaOrig = ctx.originanteByOsId.get(os.id) ?? null;
     const driveCarpetaUrl =
       extraerDriveCarpetaUrl(notaOrig?.contenidoTexto || '') ||
       extraerDriveCarpetaUrl(os.contenidoTexto || '');
@@ -915,70 +997,212 @@ export function extraerEquipamientoAprobado(
     }
   }
 
-  return Array.from(vistos.values());
+  const out = Array.from(vistos.values());
+  equipamientoAprobadoCache.set(notasLibro, out);
+  return out;
 }
 
-/**
- * Combina el elenco/catálogo base con:
- * 1) PDFs de planos indexados en Google Drive dentro de `notasLibro` (para abrir "el plano aprobado en sí")
- * 2) Planos de ingeniería aprobados o aprobados con observaciones en tablas de calificación de Órdenes de Servicio (`COMTC2-TU1-*`),
- *    excluyendo explícitamente presentaciones de equipamiento principal de proveedores.
- */
-export function consolidarCatalogoPlanos(planos: Plano[], notasLibro: NotaLibro[]): Plano[] {
-  const pdfListIndex = indexarArchivosPlanosPorCodigo(notasLibro);
+interface PreparedNotaEntry {
+  nota: NotaLibro;
+  corpusUpper: string;
+  esOS: boolean;
+  displayCodeCompact: string;
+  rawCodeCompact: string;
+  refsCompact: string[];
+  originanteSearchHaystack: string;
+}
+
+interface PreparedNotasContext {
+  entries: PreparedNotaEntry[];
+  ordenesSorted: NotaLibro[];
+  notasByCodeToken: Map<string, NotaLibro[]>;
+  osByCodeCompact: Map<string, NotaLibro>;
+  originanteByOsId: Map<string, NotaLibro | null>;
+}
+
+const preparedNotasCache = new WeakMap<NotaLibro[], PreparedNotasContext>();
+
+function addTokenToIndex(map: Map<string, Set<NotaLibro>>, token: string, nota: NotaLibro) {
+  if (!token || token.length < 4) return;
+  let set = map.get(token);
+  if (!set) {
+    set = new Set();
+    map.set(token, set);
+  }
+  set.add(nota);
+}
+
+function getPreparedNotasContext(notasLibro: NotaLibro[]): PreparedNotasContext {
+  const key = Array.isArray(notasLibro) ? notasLibro : EMPTY_NOTAS_KEY;
+  const cached = preparedNotasCache.get(key);
+  if (cached) return cached;
+
+  const entries: PreparedNotaEntry[] = [];
+  const ordenesSorted: NotaLibro[] = [];
+  const rawTokenMap = new Map<string, Set<NotaLibro>>();
+  const osByCodeCompact = new Map<string, NotaLibro>();
+
+  for (const n of key) {
+    if (esArchivoDePlanoNota(n)) continue;
+    const corpusUpper = normalizarCodigoKey(
+      `${n.codigo || ''} ${n.titulo || ''} ${n.nombreArchivo || ''} ${n.resumen || ''} ${(n.referenciasNotas || []).join(' ')} ${(n.preguntasOPuntos || []).join(' ')} ${(n.respuestasODescargos || []).join(' ')} ${n.contenidoTexto || ''}`
+    );
+    const esOS = esOrdenDeServicioNota(n);
+    const displayCodeCompact = normalizarCodigoKey(obtenerCodigoDisplayOS(n) || n.codigo || '').replace(/\s+/g, '');
+    const rawCodeCompact = normalizarCodigoKey(n.codigo || '').replace(/\s+/g, '');
+    const refsCompact = (n.referenciasNotas || []).map(r => normalizarCodigoKey(r).replace(/\s+/g, '')).filter(Boolean);
+    const ownHeader = String(n.contenidoTexto || '').slice(0, 600).split(/Nota\s+(?:Originante|Antecedente)/i)[0];
+    const originanteSearchHaystack = normalizarCodigoKey(
+      `${n.nombreArchivo || ''} ${n.codigo || ''} ${ownHeader}`
+    ).replace(/\s+/g, '');
+
+    entries.push({
+      nota: n,
+      corpusUpper,
+      esOS,
+      displayCodeCompact,
+      rawCodeCompact,
+      refsCompact,
+      originanteSearchHaystack,
+    });
+
+    if (esOS) {
+      ordenesSorted.push(n);
+    }
+
+    if (displayCodeCompact && !osByCodeCompact.has(displayCodeCompact)) osByCodeCompact.set(displayCodeCompact, n);
+    if (rawCodeCompact && !osByCodeCompact.has(rawCodeCompact)) osByCodeCompact.set(rawCodeCompact, n);
+    for (const r of refsCompact) {
+      if (!osByCodeCompact.has(r)) osByCodeCompact.set(r, n);
+    }
+
+    // Indexar tokens con guion del corpus para búsqueda O(1)
+    const dashedMatches = corpusUpper.match(/[A-Z0-9]+(?:-[A-Z0-9]+)+/g);
+    if (dashedMatches) {
+      for (const tok of dashedMatches) {
+        addTokenToIndex(rawTokenMap, tok, n);
+        const baseTok = baseCodigoPlano(tok);
+        if (baseTok && baseTok !== tok) addTokenToIndex(rawTokenMap, baseTok, n);
+      }
+    }
+    const prefixMatches = corpusUpper.match(/(?:ET|L-EB-VQ|LAT)-[A-Z0-9]+(?:-[A-Z0-9]+)*/g);
+    if (prefixMatches) {
+      for (const tok of prefixMatches) {
+        addTokenToIndex(rawTokenMap, tok, n);
+        const baseTok = baseCodigoPlano(tok);
+        if (baseTok && baseTok !== tok) addTokenToIndex(rawTokenMap, baseTok, n);
+      }
+    }
+    if (esOS) {
+      const califs = extraerCalificacionesDeNota(n);
+      for (const cal of califs) {
+        addTokenToIndex(rawTokenMap, cal.codigoNorm, n);
+        const baseCal = baseCodigoPlano(cal.codigoNorm);
+        if (baseCal && baseCal !== cal.codigoNorm) addTokenToIndex(rawTokenMap, baseCal, n);
+      }
+    }
+  }
+
+  ordenesSorted.sort(compararNotasMasRecientes);
+
+  const notasByCodeToken = new Map<string, NotaLibro[]>();
+  for (const [tok, set] of rawTokenMap.entries()) {
+    const arr = Array.from(set);
+    if (arr.length > 1) arr.sort(compararNotasMasRecientes);
+    notasByCodeToken.set(tok, arr);
+  }
+
+  const originanteByOsId = new Map<string, NotaLibro | null>();
+  for (const os of ordenesSorted) {
+    const orig = buscarNotaOriginanteFast(os, entries);
+    originanteByOsId.set(os.id, orig);
+  }
+
+  const ctx: PreparedNotasContext = {
+    entries,
+    ordenesSorted,
+    notasByCodeToken,
+    osByCodeCompact,
+    originanteByOsId,
+  };
+  preparedNotasCache.set(key, ctx);
+  return ctx;
+}
+
+function buscarNotaOriginanteFast(os: NotaLibro, entries: PreparedNotaEntry[]): NotaLibro | null {
+  const osDisplay = normalizarCodigoKey(obtenerCodigoDisplayOS(os, os.codigo) || '').replace(/\s+/g, '');
+  const origTexto = extraerCodigoNotaOriginanteTexto(os);
+  const candidatos = [
+    origTexto,
+    ...(Array.isArray(os.respondeANotas) ? os.respondeANotas : []),
+    ...(Array.isArray(os.referenciasNotas) ? os.referenciasNotas : []),
+  ]
+    .map(c => normalizarCodigoKey(c || '').replace(/\s+/g, ''))
+    .filter(c => c.length >= 6 && c !== osDisplay);
+
+  if (candidatos.length === 0) return null;
+
+  for (const cand of candidatos) {
+    const match = entries.find(e => {
+      if (e.nota.id === os.id) return false;
+      if (e.esOS) return false;
+      if (osDisplay && e.displayCodeCompact === osDisplay) return false;
+      return e.originanteSearchHaystack.includes(cand);
+    });
+    if (match) return match.nota;
+  }
+  return null;
+}
+
+export function consolidarCatalogoPlanos(
+  planos: Plano[],
+  notasLibro: NotaLibro[],
+  driveDocs?: DriveDocIndexable[]
+): Plano[] {
+  const pdfListIndex = indexarArchivosPlanosPorCodigo(notasLibro, driveDocs);
   const map = new Map<string, Plano>();
 
   for (const p of planos) {
-    if (esDocumentoEquipamiento(p.codigo, p.descripcion)) continue;
     const key = normalizarCodigoKey(p.codigo);
     if (!key) continue;
-    const candidatos = pdfListIndex.get(key) || pdfListIndex.get(baseCodigoPlano(key));
+    const baseKey = baseCodigoPlano(key);
+    const candidatos = pdfListIndex.get(key) || pdfListIndex.get(baseKey);
     const pdfMatch = seleccionarArchivoPlano(candidatos, p.revision);
-    map.set(key, {
+    const emitidoActual =
+      p.emitido === false
+        ? Boolean(pdfMatch?.driveUrl || p.selloApc || p.ordenServicioCodigo)
+        : true;
+    const prev = map.get(baseKey);
+    const nextItem: Plano = {
       ...p,
+      emitido: emitidoActual,
       urlDrive: p.urlDrive || pdfMatch?.driveUrl,
-    });
+    };
+    if (!prev || (!prev.selloApc && nextItem.selloApc) || (prev.emitido === false && nextItem.emitido)) {
+      map.set(baseKey, nextItem);
+    }
   }
 
-  const ordenes = (Array.isArray(notasLibro) ? notasLibro : [])
-    .filter(esOrdenDeServicioNota)
-    .sort(compararNotasMasRecientes);
-
-  for (const os of ordenes) {
+  const ctx = getPreparedNotasContext(notasLibro);
+  for (const os of ctx.ordenesSorted) {
     const califs = extraerCalificacionesDeNota(os);
     const osCodDisplay = obtenerCodigoDisplayOS(os);
     for (const cal of califs) {
-      if (esDocumentoEquipamiento(cal.codigo, cal.descripcion, os)) continue;
       const key = cal.codigoNorm;
       const baseKey = baseCodigoPlano(key);
       const candidatos = pdfListIndex.get(key) || pdfListIndex.get(baseKey);
       const pdfMatch = seleccionarArchivoPlano(candidatos, cal.revision);
-      const existing = map.get(key) || map.get(baseKey);
+      const existing = map.get(baseKey) || map.get(key);
 
       if (existing) {
         const esAprobOs = cal.estado === 'aprobado' || cal.estado === 'aprobado_con_observaciones';
-        map.set(normalizarCodigoKey(existing.codigo), {
+        map.set(baseCodigoPlano(existing.codigo), {
           ...existing,
+          emitido: true,
           revision: esAprobOs && cal.revision ? cal.revision : existing.revision,
           descripcion: esAprobOs && cal.descripcion ? cal.descripcion : existing.descripcion,
           urlDrive: pdfMatch?.driveUrl || existing.urlDrive,
           ordenServicioCodigo: existing.ordenServicioCodigo || osCodDisplay || undefined,
-        });
-      } else if (cal.estado === 'aprobado' || cal.estado === 'aprobado_con_observaciones') {
-        map.set(key, {
-          codigo: cal.codigo,
-          descripcion: cal.descripcion,
-          disciplina: inferirDisciplinaPorCodigo(cal.codigo, cal.descripcion),
-          revision: cal.revision || 'EO',
-          proyecto: inferirProyectoPorCodigo(cal.codigo, cal.descripcion),
-          estado:
-            cal.estado === 'aprobado_con_observaciones'
-              ? 'Aprobado con Observaciones'
-              : 'Aprobado',
-          selloApc: true,
-          fecha: os.fecha,
-          urlDrive: pdfMatch?.driveUrl,
-          ordenServicioCodigo: osCodDisplay || undefined,
         });
       }
     }
@@ -987,52 +1211,74 @@ export function consolidarCatalogoPlanos(planos: Plano[], notasLibro: NotaLibro[
   return Array.from(map.values());
 }
 
+const evaluacionPlanoCache = new WeakMap<
+  Plano,
+  WeakMap<NotaLibro[], WeakMap<DriveDocIndexable[], EvaluacionAprobacionPlano>>
+>();
+
 export function evaluarAprobacionPlano(
   plano: Plano,
-  notasLibro: NotaLibro[]
+  notasLibro: NotaLibro[],
+  driveDocs?: DriveDocIndexable[]
 ): EvaluacionAprobacionPlano {
+  const notasKey = Array.isArray(notasLibro) ? notasLibro : EMPTY_NOTAS_KEY;
+  const docsKey = Array.isArray(driveDocs) && driveDocs.length > 0 ? driveDocs : EMPTY_DRIVE_DOCS_KEY;
+
+  let byNotas = evaluacionPlanoCache.get(plano);
+  if (byNotas) {
+    const byDocs = byNotas.get(notasKey);
+    const cached = byDocs?.get(docsKey);
+    if (cached) return cached;
+  } else {
+    byNotas = new WeakMap();
+    evaluacionPlanoCache.set(plano, byNotas);
+  }
+  let byDocs = byNotas.get(notasKey);
+  if (!byDocs) {
+    byDocs = new WeakMap();
+    byNotas.set(notasKey, byDocs);
+  }
+
   const cod = normalizarCodigoKey(plano.codigo || '');
   const baseCod = baseCodigoPlano(cod);
-  const notasVinculadas: NotaLibro[] = [];
+  const ctx = getPreparedNotasContext(notasKey);
+  let notasVinculadas: NotaLibro[] = [];
 
-  if (cod.length >= 4 && Array.isArray(notasLibro) && notasLibro.length > 0) {
-    for (const n of notasLibro) {
-      // No mezclar archivos PDF de planos como si fueran Notas del Libro
-      if (esArchivoDePlanoNota(n)) continue;
-      const corpus = normalizarCodigoKey(
-        `${n.codigo || ''} ${n.titulo || ''} ${n.nombreArchivo || ''} ${n.resumen || ''} ${(n.referenciasNotas || []).join(' ')} ${(n.preguntasOPuntos || []).join(' ')} ${(n.respuestasODescargos || []).join(' ')} ${n.contenidoTexto || ''}`
-      );
-      if (containsCode(corpus, cod)) {
-        notasVinculadas.push(n);
+  if (cod.length >= 4 && ctx.entries.length > 0) {
+    const isStandardDashed = /^[A-Z0-9]+(?:-[A-Z0-9]+)+$/.test(cod);
+    if (isStandardDashed) {
+      const mCod = ctx.notasByCodeToken.get(cod);
+      const mBase = baseCod !== cod ? ctx.notasByCodeToken.get(baseCod) : undefined;
+      if (mCod && mBase) {
+        const merged = new Set<NotaLibro>([...mCod, ...mBase]);
+        notasVinculadas = Array.from(merged).sort(compararNotasMasRecientes);
+      } else if (mCod) {
+        notasVinculadas = [...mCod];
+      } else if (mBase) {
+        notasVinculadas = [...mBase];
+      }
+    } else {
+      for (const entry of ctx.entries) {
+        if (containsCode(entry.corpusUpper, cod)) {
+          notasVinculadas.push(entry.nota);
+        }
+      }
+      if (notasVinculadas.length > 1) {
+        notasVinculadas.sort(compararNotasMasRecientes);
       }
     }
   }
 
-  notasVinculadas.sort(compararNotasMasRecientes);
   const ordenesServicio = notasVinculadas.filter(esOrdenDeServicioNota);
 
-  // Si el plano trae ordenServicioCodigo explícito y no se vinculó por texto, buscar esa OS por código
-  if (plano.ordenServicioCodigo && Array.isArray(notasLibro)) {
+  if (plano.ordenServicioCodigo && ctx.entries.length > 0) {
     const osCodNorm = normalizarCodigoKey(plano.ordenServicioCodigo).replace(/\s+/g, '');
-    const explicit =
-      notasLibro.find(n => {
-        if (esArchivoDePlanoNota(n)) return false;
-        const display = normalizarCodigoKey(obtenerCodigoDisplayOS(n) || n.codigo || '').replace(/\s+/g, '');
-        const rawCod = normalizarCodigoKey(n.codigo || '').replace(/\s+/g, '');
-        return (
-          display === osCodNorm ||
-          rawCod === osCodNorm ||
-          (n.referenciasNotas || []).some(
-            r => normalizarCodigoKey(r).replace(/\s+/g, '') === osCodNorm
-          )
-        );
-      }) || null;
+    const explicit = ctx.osByCodeCompact.get(osCodNorm) || null;
     if (explicit && !ordenesServicio.some(o => o.id === explicit.id)) {
       ordenesServicio.unshift(explicit);
     }
   }
 
-  // Estado base desde el objeto Plano (Elenco / catálogo)
   let estado: EstadoAprobacionPlano = 'en_revision';
   const estadoPlanoTxt = normalizarTextoPlano(plano.estado || '');
   const estadoDesdePlano = clasificarTextoEstadoAprobacion(plano.estado || '');
@@ -1046,7 +1292,6 @@ export function evaluarAprobacionPlano(
     estado = 'aprobado_con_observaciones';
   }
 
-  // Evaluar decisiones desde las Órdenes de Servicio reales ordenadas de la más reciente a la más antigua
   let ordenServicioAprobacion: NotaLibro | null = null;
   let observacionDesdeOs: string | null = null;
   let revisionAprobada: string | null = null;
@@ -1059,7 +1304,6 @@ export function evaluarAprobacionPlano(
     );
 
     if (calFila) {
-      // Decisión explícita de la tabla para este plano específico (la OS más reciente gana)
       if (calFila.estado === 'aprobado') {
         estado = 'aprobado';
         ordenServicioAprobacion = os;
@@ -1081,7 +1325,6 @@ export function evaluarAprobacionPlano(
         break;
       }
       if (calFila.estado === 'observado') {
-        // Solo marcar observado si no tiene ya un sello APC posterior en Elenco
         const fechaOs = parseFechaDocumentoMs(os);
         const fechaPlano = plano.fecha ? Date.parse(`${String(plano.fecha).slice(0, 10)}T00:00:00Z`) : 0;
         if (estado === 'en_revision' || fechaOs >= fechaPlano) {
@@ -1098,7 +1341,6 @@ export function evaluarAprobacionPlano(
         break;
       }
     } else {
-      // Fallback cuando la OS no tiene tabla estructurada para este documento
       const fragmentos = extraerFragmentosPlanoDeNota(os, cod);
       const decisionLocal = clasificarTextoEstadoAprobacion(fragmentos.join(' '));
       if (decisionLocal === 'aprobado_con_observaciones') {
@@ -1150,10 +1392,9 @@ export function evaluarAprobacionPlano(
   const ordenServicioCodigo =
     obtenerCodigoDisplayOS(ordenServicioAprobacion, plano.ordenServicioCodigo) || null;
 
-  const notaOriginante =
-    ordenServicioAprobacion && Array.isArray(notasLibro)
-      ? buscarNotaOriginante(ordenServicioAprobacion, notasLibro)
-      : null;
+  const notaOriginante = ordenServicioAprobacion
+    ? ctx.originanteByOsId.get(ordenServicioAprobacion.id) ?? null
+    : null;
   const origRawFallback = extraerCodigoNotaOriginanteTexto(ordenServicioAprobacion);
   const notaOriginanteCodigo = notaOriginante
     ? obtenerCodigoDisplayOS(notaOriginante, origRawFallback || notaOriginante.codigo)
@@ -1161,7 +1402,7 @@ export function evaluarAprobacionPlano(
       ? origRawFallback
       : null;
 
-  const archivosPorCod = indexarArchivosPlanosPorCodigo(notasLibro);
+  const archivosPorCod = indexarArchivosPlanosPorCodigo(notasKey, docsKey);
   const archivosPlanoDrive =
     archivosPorCod.get(cod) || archivosPorCod.get(baseCod) || [];
   const archivoPlanoDrive = seleccionarArchivoPlano(
@@ -1171,12 +1412,23 @@ export function evaluarAprobacionPlano(
 
   const esAprobadoDirecto = estado === 'aprobado';
   const esAprobadoConObs = estado === 'aprobado_con_observaciones';
+  const esAprobadoOCondicional = esAprobadoDirecto || esAprobadoConObs;
+  const pendientePorEstado = esEstadoPendienteEmision(plano);
+  const tieneRespaldoEmision =
+    esAprobadoOCondicional ||
+    estado === 'observado' ||
+    Boolean(ordenServicioAprobacion) ||
+    Boolean(archivoPlanoDrive);
+  const esPendienteEmision = pendientePorEstado && !tieneRespaldoEmision;
+  const esEmitido = !esPendienteEmision;
 
-  return {
+  const result: EvaluacionAprobacionPlano = {
     estado,
+    esEmitido,
+    esPendienteEmision,
     esAprobadoDirecto,
     esAprobadoConObs,
-    esAprobadoOCondicional: esAprobadoDirecto || esAprobadoConObs,
+    esAprobadoOCondicional,
     notasVinculadas,
     ordenesServicio,
     ordenServicioAprobacion,
@@ -1188,5 +1440,183 @@ export function evaluarAprobacionPlano(
     notaOriginanteCodigo,
     archivoPlanoDrive,
     archivosPlanoDrive,
+  };
+
+  byDocs.set(docsKey, result);
+  return result;
+}
+
+export interface MetricasFrenteIngenieria {
+  frenteId: string;
+  planificados: number;
+  emitidos: number;
+  pendientesEmision: number;
+  tieneElencoMaestro: boolean;
+  emitidosCatalogo: number;
+  aprobadosDirecto: number;
+  aprobadosConObs: number;
+  aprobadosAny: number;
+  enRevision: number;
+  pctEmision: number;
+  pctAprobacion: number;
+}
+
+export interface MetricasGlobalesIngenieria {
+  totalPlanificados: number;
+  totalEmitidos: number;
+  totalPendientesEmision: number;
+  tieneElencoMaestro: boolean;
+  totalEmitidosCatalogo: number;
+  totalApcDirecto: number;
+  totalApcConObs: number;
+  totalAprobadosAny: number;
+  totalEnRevision: number;
+  pctEmisionGlobal: string;
+  pctEmisionGlobalNum: number;
+  pctAprobacionSobreEmitidos: string;
+  porFrente: Record<string, MetricasFrenteIngenieria>;
+}
+
+export function calcularMetricasEmisionYAprobacion(
+  planosConsolidados: Plano[],
+  notasLibro: NotaLibro[],
+  options?: {
+    totalPlanificados?: number;
+    totalEmitidosElenco?: number;
+    planificadosPorFrente?: Record<string, number>;
+    emitidosPorFrenteElenco?: Record<string, number>;
+    frenteIds?: string[];
+    matchFrenteFn?: (proyecto: string, frenteId: string) => boolean;
+    driveDocs?: DriveDocIndexable[];
+  }
+): MetricasGlobalesIngenieria {
+  const evaluaciones = planosConsolidados.map(plano => ({
+    plano,
+    evalInfo: evaluarAprobacionPlano(plano, notasLibro, options?.driveDocs),
+  }));
+
+  let emitidosCatalogo = 0;
+  let totalApcDirecto = 0;
+  let totalApcConObs = 0;
+  let totalEnRevision = 0;
+
+  for (const { evalInfo } of evaluaciones) {
+    if (!evalInfo.esEmitido) continue;
+    emitidosCatalogo++;
+    if (evalInfo.esAprobadoConObs) totalApcConObs++;
+    else if (evalInfo.esAprobadoDirecto) totalApcDirecto++;
+    else totalEnRevision++;
+  }
+
+  const totalAprobadosAny = totalApcDirecto + totalApcConObs;
+  const planificadosElenco =
+    Number.isFinite(Number(options?.totalPlanificados)) && Number(options?.totalPlanificados) > 0
+      ? Math.round(Number(options?.totalPlanificados))
+      : TOTAL_PLANIFICADOS_CONTRATO_GLOBAL;
+  const tieneElencoMaestro = planificadosElenco > 0;
+  const totalPlanificados = planificadosElenco;
+
+  const rawEmitidos = emitidosCatalogo;
+
+  const totalEmitidos =
+    totalPlanificados > 0
+      ? Math.max(0, Math.min(totalPlanificados, rawEmitidos))
+      : Math.max(0, rawEmitidos);
+
+  const totalPendientesEmision =
+    totalPlanificados > 0 ? Math.max(0, totalPlanificados - totalEmitidos) : 0;
+
+  const rawPctGlobal =
+    totalPlanificados > 0
+      ? Math.min(100, Math.max(0, (totalEmitidos / totalPlanificados) * 100))
+      : 0;
+  const pctEmisionGlobalNum =
+    totalPlanificados > 0 && totalEmitidos < totalPlanificados && rawPctGlobal >= 99.95
+      ? 99.9
+      : rawPctGlobal;
+
+  const baseAprobDenominador = Math.max(totalEmitidos, emitidosCatalogo);
+  const pctAprobacionNum =
+    baseAprobDenominador > 0
+      ? Math.min(100, Math.max(0, (totalAprobadosAny / baseAprobDenominador) * 100))
+      : 0;
+
+  const porFrente: Record<string, MetricasFrenteIngenieria> = {};
+  const frenteIds = options?.frenteIds || [];
+  const matchFrenteFn = options?.matchFrenteFn;
+
+  if (frenteIds.length > 0 && matchFrenteFn) {
+    for (const frenteId of frenteIds) {
+      const itemsFrente = evaluaciones.filter(it => matchFrenteFn(it.plano.proyecto, frenteId));
+      let emitCatF = 0;
+      let apDirectoF = 0;
+      let apObsF = 0;
+      let enRevF = 0;
+
+      for (const { evalInfo } of itemsFrente) {
+        if (!evalInfo.esEmitido) continue;
+        emitCatF++;
+        if (evalInfo.esAprobadoConObs) apObsF++;
+        else if (evalInfo.esAprobadoDirecto) apDirectoF++;
+        else enRevF++;
+      }
+
+      const planElencoRaw = Number(options?.planificadosPorFrente?.[frenteId] || 0);
+      const fallbackFrente = Number(PLANIFICADOS_POR_FRENTE_CONTRATO[frenteId] || 0);
+      const planElencoF = planElencoRaw > 0 ? Math.round(planElencoRaw) : fallbackFrente;
+      const tieneElencoF = planElencoF > 0;
+
+      const planificadosF = planElencoF > 0 ? planElencoF : itemsFrente.length;
+      const rawEmitF = emitCatF;
+      const emitidosF =
+        planificadosF > 0 ? Math.max(0, Math.min(planificadosF, rawEmitF)) : Math.max(0, rawEmitF);
+      const pendientesF = Math.max(0, planificadosF - emitidosF);
+      const aprobadosAnyF = apDirectoF + apObsF;
+
+      const pctRedondeadoF =
+        planificadosF > 0
+          ? Math.min(100, Math.max(0, Math.round((emitidosF / planificadosF) * 100)))
+          : 0;
+      const pctEmisionF =
+        planificadosF > 0 && emitidosF < planificadosF && pctRedondeadoF >= 100
+          ? 99
+          : pctRedondeadoF;
+      const baseAprobF = Math.max(emitidosF, emitCatF);
+      const pctAprobacionF =
+        baseAprobF > 0
+          ? Math.min(100, Math.max(0, Math.round((aprobadosAnyF / baseAprobF) * 100)))
+          : 0;
+
+      porFrente[frenteId] = {
+        frenteId,
+        planificados: planificadosF,
+        emitidos: emitidosF,
+        pendientesEmision: pendientesF,
+        tieneElencoMaestro: tieneElencoF,
+        emitidosCatalogo: emitCatF,
+        aprobadosDirecto: apDirectoF,
+        aprobadosConObs: apObsF,
+        aprobadosAny: aprobadosAnyF,
+        enRevision: enRevF,
+        pctEmision: pctEmisionF,
+        pctAprobacion: pctAprobacionF,
+      };
+    }
+  }
+
+  return {
+    totalPlanificados,
+    totalEmitidos,
+    totalPendientesEmision,
+    tieneElencoMaestro,
+    totalEmitidosCatalogo: emitidosCatalogo,
+    totalApcDirecto,
+    totalApcConObs,
+    totalAprobadosAny,
+    totalEnRevision,
+    pctEmisionGlobal: pctEmisionGlobalNum.toFixed(1),
+    pctEmisionGlobalNum,
+    pctAprobacionSobreEmitidos: pctAprobacionNum.toFixed(1),
+    porFrente,
   };
 }

@@ -127,20 +127,28 @@ const HashNavigationSync: React.FC = () => {
 };
 
 const MainContent: React.FC = () => {
-  const { activeTab } = useApp();
+  const { renderedTab } = useApp();
+  const dashboardMountedRef = useRef(false);
+  if (renderedTab === 'dashboard') {
+    dashboardMountedRef.current = true;
+  }
 
   return (
     <main className="flex-1 overflow-y-auto overflow-x-hidden pb-24 safe-bottom relative w-full">
       <div className="max-w-6xl mx-auto p-3 sm:p-4 lg:p-6 w-full">
-        {activeTab === 'dashboard' && <DashboardTab />}
-        {activeTab === 'planos' && <PlanosTab />}
-        {activeTab === 'comparador' && <ComparadorTab />}
-        {activeTab === 'hitos' && <HitosTab />}
-        {activeTab === 'minutas' && <MinutasTab />}
-        {activeTab === 'informes' && <InformesTab />}
-        {activeTab === 'interferencias' && <InterferenciasTab />}
-        {activeTab === 'anotador' && <AnotadorTab />}
-        {activeTab === 'chat' && <ChatTab />}
+        {dashboardMountedRef.current && (
+          <div className={renderedTab === 'dashboard' ? 'block' : 'hidden'}>
+            <DashboardTab />
+          </div>
+        )}
+        {renderedTab === 'planos' && <PlanosTab />}
+        {renderedTab === 'comparador' && <ComparadorTab />}
+        {renderedTab === 'hitos' && <HitosTab />}
+        {renderedTab === 'minutas' && <MinutasTab />}
+        {renderedTab === 'informes' && <InformesTab />}
+        {renderedTab === 'interferencias' && <InterferenciasTab />}
+        {renderedTab === 'anotador' && <AnotadorTab />}
+        {renderedTab === 'chat' && <ChatTab />}
       </div>
     </main>
   );

@@ -97,7 +97,6 @@ export const ChatProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
     interferencias,
     notasLibro,
     notasCampo,
-    totalPlanificados,
     hidratarNotasLibroEnServidorLocal,
   } = useObra();
   const { minutas, compromisosMinutas, notasPedido } = useMinutas();
@@ -396,7 +395,7 @@ export const ChatProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
 
       return {
         resumenPlanos: {
-          totalPlanificados,
+          totalPlanificados: planos.length,
           emitidos: planos.length,
           conSelloApc: apcCount,
           porDisciplina: resumenPorDisciplina,
@@ -465,7 +464,6 @@ export const ChatProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
     },
     [
       planos,
-      totalPlanificados,
       hitos,
       interferencias,
       minutas,

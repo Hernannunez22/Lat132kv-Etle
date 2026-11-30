@@ -2,10 +2,13 @@ import {
   collection,
   deleteDoc,
   doc,
+  enableNetwork,
   getDoc,
   getDocs,
+  getDocsFromServer,
   increment,
   onSnapshot,
+  onSnapshotsInSync,
   query,
   serverTimestamp,
   setDoc,
@@ -16,7 +19,17 @@ import {
   Timestamp,
 } from 'firebase/firestore';
 import type { User } from 'firebase/auth';
-import { db, handleFirestoreError, OperationType } from '../firebase';
+import {
+  db,
+  getFirestoreConnectionState,
+  handleFirestoreError,
+  isFirestoreOfflineError,
+  isFirestoreQuotaError,
+  isFirestoreSafeForWrite,
+  OperationType,
+  reportFirestoreNetworkError,
+  reportFirestoreSnapshotState,
+} from '../firebase';
 import type {
   AppConfig,
   ChatAdjuntoPdf,
@@ -38,6 +51,8 @@ import { DEFAULT_DRIVE_ROOT_FOLDER_ID } from './googleAuth';
 
 export const DEFAULT_WORKSPACE_ID = 'obra-132kv-principal';
 export const BOOTSTRAP_ADMIN_EMAIL = 'hernannunez27@gmail.com';
+export const FIRESTORE_AUTO_SYNC_WRITES = false;
+const FIRESTORE_BOOTSTRAP_TIMEOUT_MS = 3000;
 const CHUNK_CHAR_SIZE = 320000; // < 400KB limit in firestore.rules
 const MAX_CHUNKS_PER_PLIEGO = 24; // Hasta ~7.6 MB de texto completo por pliego en Firestore
 
@@ -81,7 +96,86 @@ export interface WorkspaceSessionInfo {
   workspaceExists: boolean;
 }
 
+export function assertFirestoreWriteReady(operationLabel: string): void {
+  if (!isFirestoreSafeForWrite()) {
+    const conn = getFirestoreConnectionState();
+    const motivo =
+      typeof navigator !== 'undefined' && navigator.onLine === false
+        ? 'el navegador está sin conexión'
+        : conn.fromCache || conn.status === 'cache'
+          ? 'la lectura activa proviene de caché offline'
+          : 'Cloud Firestore no está conectado al servidor';
+    const err = new Error(
+      `Firestore offline (${operationLabel}): ${motivo}. Escritura bloqueada para proteger los datos.`
+    );
+    reportFirestoreNetworkError(err, operationLabel);
+    throw err;
+  }
+}
+
+async function withOfflineRetry<T>(fn: () => Promise<T>, maxRetries = 2): Promise<T> {
+  let attempt = 0;
+  while (true) {
+    try {
+      return await fn();
+    } catch (err) {
+      if (!isFirestoreOfflineError(err) || attempt >= maxRetries) {
+        throw err;
+      }
+      if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+        throw err;
+      }
+      attempt++;
+      await enableNetwork(db).catch(() => {});
+      await new Promise(resolve => setTimeout(resolve, 900 * attempt));
+    }
+  }
+}
+
 export async function bootstrapWorkspaceForUser(user: User): Promise<WorkspaceSessionInfo | null> {
+  if (!user?.uid || !user.emailVerified) return null;
+
+  const uid = user.uid;
+  const email = (user.email || '').toLowerCase().trim();
+  const isBootAdmin = email === BOOTSTRAP_ADMIN_EMAIL;
+  const fallbackSession: WorkspaceSessionInfo = {
+    workspaceId: DEFAULT_WORKSPACE_ID,
+    uid,
+    email,
+    role: isBootAdmin ? 'admin' : 'engineer',
+    memberUids: [uid],
+    workspaceExists: true,
+  };
+
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  const timeoutPromise = new Promise<WorkspaceSessionInfo>(resolve => {
+    timer = setTimeout(() => {
+      console.warn(
+        `[FirestoreSync] Bootstrap de Firestore superó ${FIRESTORE_BOOTSTRAP_TIMEOUT_MS}ms; iniciando en Modo Directo Google Drive.`
+      );
+      resolve(fallbackSession);
+    }, FIRESTORE_BOOTSTRAP_TIMEOUT_MS);
+  });
+
+  try {
+    const result = await Promise.race([bootstrapWorkspaceForUserCore(user), timeoutPromise]);
+    return result;
+  } catch (err) {
+    if (isFirestoreQuotaError(err) || isFirestoreOfflineError(err)) {
+      console.warn(
+        '[FirestoreSync] Firestore no disponible o con cuota excedida durante bootstrap; iniciando en Modo Directo Google Drive:',
+        err instanceof Error ? err.message : String(err)
+      );
+      return fallbackSession;
+    }
+    console.warn('[FirestoreSync] Error no fatal en bootstrap; continuando con sesión activa:', err);
+    return fallbackSession;
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+async function bootstrapWorkspaceForUserCore(user: User): Promise<WorkspaceSessionInfo | null> {
   if (!user?.uid || !user.emailVerified) return null;
 
   const uid = user.uid;
@@ -89,129 +183,231 @@ export async function bootstrapWorkspaceForUser(user: User): Promise<WorkspaceSe
   const displayName = clampStr(user.displayName || email.split('@')[0] || 'Ingeniero', 120);
   const isBootAdmin = email === BOOTSTRAP_ADMIN_EMAIL;
 
-  // 1. Guardar perfil privado (PII aislado por usuario)
-  const profilePath = `users/${uid}/private/profile`;
+  // 1. Verificar perfil privado solo si las escrituras automáticas están habilitadas
   const profileRef = doc(db, 'users', uid, 'private', 'profile');
-  try {
-    const profSnap = await getDoc(profileRef);
-    const deviceHint = clampStr(
-      typeof navigator !== 'undefined' && /Mobi|Android|iPhone|iPad/i.test(navigator.userAgent)
-        ? 'Celular / PWA'
-        : 'Notebook / Escritorio',
-      120
-    );
-    if (!profSnap.exists()) {
-      await setDoc(profileRef, {
-        uid,
-        email: clampStr(email, 200),
-        displayName,
-        lastDevice: deviceHint,
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
+  if (FIRESTORE_AUTO_SYNC_WRITES) {
+    try {
+      await withOfflineRetry(async () => {
+        const profSnap = await getDoc(profileRef);
+        const deviceHint = clampStr(
+          typeof navigator !== 'undefined' && /Mobi|Android|iPhone|iPad/i.test(navigator.userAgent)
+            ? 'Celular / PWA'
+            : 'Notebook / Escritorio',
+          120
+        );
+        const safeEmail = clampStr(email, 200);
+        if (!profSnap.exists()) {
+          await setDoc(profileRef, {
+            uid,
+            email: safeEmail,
+            displayName,
+            lastDevice: deviceHint,
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          });
+        } else {
+          const existing = profSnap.data() || {};
+          const requiereCambios =
+            existing.uid !== uid ||
+            String(existing.email || '').toLowerCase().trim() !== safeEmail ||
+            String(existing.displayName || '') !== displayName;
+          if (requiereCambios) {
+            await updateDoc(profileRef, {
+              email: safeEmail,
+              displayName,
+              lastDevice: deviceHint,
+              updatedAt: serverTimestamp(),
+            });
+          }
+        }
       });
-    } else {
-      await updateDoc(profileRef, {
-        email: clampStr(email, 200),
-        displayName,
-        lastDevice: deviceHint,
-        updatedAt: serverTimestamp(),
-      });
+    } catch (err) {
+      if (isFirestoreQuotaError(err)) {
+        console.warn(
+          '[FirestoreSync] Límite de cuota alcanzado al verificar/guardar perfil privado (escritura omitida):',
+          err instanceof Error ? err.message : String(err)
+        );
+      } else if (isFirestoreOfflineError(err)) {
+        throw err;
+      } else {
+        console.warn(
+          '[FirestoreSync] No se pudo actualizar el perfil privado; continuando bootstrap:',
+          err instanceof Error ? err.message : String(err)
+        );
+      }
     }
-  } catch (err) {
-    handleFirestoreError(err, OperationType.WRITE, profilePath);
   }
 
   const wsRef = doc(db, 'workspaces', DEFAULT_WORKSPACE_ID);
   const memberRef = doc(db, 'workspaces', DEFAULT_WORKSPACE_ID, 'members', uid);
 
   // 2. Verificar si usuario colaborador tiene invitación pendiente si aún no es miembro
+  let invitesSkippedByQuota = false;
   if (!isBootAdmin) {
     let isMember = false;
     try {
-      const mSnap = await getDoc(memberRef);
+      const mSnap = await withOfflineRetry(() => getDoc(memberRef));
       isMember = mSnap.exists();
-    } catch {
-      isMember = false;
+    } catch (err) {
+      if (isFirestoreQuotaError(err)) {
+        invitesSkippedByQuota = true;
+        console.warn(
+          '[FirestoreSync] Límite de cuota alcanzado al consultar membresía; continuando con workspace:',
+          err instanceof Error ? err.message : String(err)
+        );
+      } else if (isFirestoreOfflineError(err)) {
+        throw err;
+      } else {
+        isMember = false;
+      }
     }
 
-    if (!isMember && email) {
-      const invitesPath = `workspaces/${DEFAULT_WORKSPACE_ID}/invites`;
+    if (!isMember && !invitesSkippedByQuota && email) {
       try {
-        const invQ = query(
-          collection(db, 'workspaces', DEFAULT_WORKSPACE_ID, 'invites'),
-          where('invitedEmail', '==', email),
-          where('status', '==', 'pending')
-        );
-        const invSnap = await getDocs(invQ);
-        if (!invSnap.empty) {
-          const invDoc = invSnap.docs[0];
-          const invData = invDoc.data();
-          const batch = writeBatch(db);
-          batch.set(memberRef, {
-            uid,
-            workspaceId: DEFAULT_WORKSPACE_ID,
-            role: 'engineer',
-            displayName,
-            addedBy: clampStr(invData.createdBy || uid, 128),
-            inviteId: invDoc.id,
-            createdAt: serverTimestamp(),
-            updatedAt: serverTimestamp(),
-          });
-          batch.update(doc(db, 'workspaces', DEFAULT_WORKSPACE_ID, 'invites', invDoc.id), {
-            status: 'accepted',
-            acceptedByUid: uid,
-            updatedAt: serverTimestamp(),
-          });
-          batch.update(wsRef, {
-            memberUids: arrayUnion(uid),
-            updatedAt: serverTimestamp(),
-          });
-          await batch.commit();
-        } else {
+        const aceptado = await withOfflineRetry(async () => {
+          const expectedInviteId = sanitizeFirestoreId(`inv_${email}`, 'inv');
+          const expectedInviteRef = doc(
+            db,
+            'workspaces',
+            DEFAULT_WORKSPACE_ID,
+            'invites',
+            expectedInviteId
+          );
+          const directInvSnap = await getDoc(expectedInviteRef);
+          if (directInvSnap.exists()) {
+            const directData = directInvSnap.data();
+            if (directData?.status === 'accepted') {
+              return true;
+            }
+            if (directData?.status === 'pending') {
+              const memberCheck = await getDoc(memberRef);
+              if (!memberCheck.exists()) {
+                const batch = writeBatch(db);
+                batch.set(memberRef, {
+                  uid,
+                  workspaceId: DEFAULT_WORKSPACE_ID,
+                  role: 'engineer',
+                  displayName,
+                  addedBy: clampStr(directData.createdBy || uid, 128),
+                  inviteId: directInvSnap.id,
+                  createdAt: serverTimestamp(),
+                  updatedAt: serverTimestamp(),
+                });
+                batch.update(expectedInviteRef, {
+                  status: 'accepted',
+                  acceptedByUid: uid,
+                  updatedAt: serverTimestamp(),
+                });
+                batch.update(wsRef, {
+                  memberUids: arrayUnion(uid),
+                  updatedAt: serverTimestamp(),
+                });
+                await batch.commit();
+              }
+              return true;
+            }
+          }
+
+          const invQ = query(
+            collection(db, 'workspaces', DEFAULT_WORKSPACE_ID, 'invites'),
+            where('invitedEmail', '==', email),
+            where('status', '==', 'pending')
+          );
+          const invSnap = await getDocs(invQ);
+          if (!invSnap.empty) {
+            const invDoc = invSnap.docs[0];
+            const invData = invDoc.data();
+            const memberCheck = await getDoc(memberRef);
+            if (!memberCheck.exists()) {
+              const batch = writeBatch(db);
+              batch.set(memberRef, {
+                uid,
+                workspaceId: DEFAULT_WORKSPACE_ID,
+                role: 'engineer',
+                displayName,
+                addedBy: clampStr(invData.createdBy || uid, 128),
+                inviteId: invDoc.id,
+                createdAt: serverTimestamp(),
+                updatedAt: serverTimestamp(),
+              });
+              batch.update(doc(db, 'workspaces', DEFAULT_WORKSPACE_ID, 'invites', invDoc.id), {
+                status: 'accepted',
+                acceptedByUid: uid,
+                updatedAt: serverTimestamp(),
+              });
+              batch.update(wsRef, {
+                memberUids: arrayUnion(uid),
+                updatedAt: serverTimestamp(),
+              });
+              await batch.commit();
+            }
+            return true;
+          }
+          return false;
+        });
+        if (!aceptado) {
           return null; // Usuario no invitado aún
         }
       } catch (err) {
-        handleFirestoreError(err, OperationType.WRITE, invitesPath);
+        if (isFirestoreQuotaError(err)) {
+          invitesSkippedByQuota = true;
+          console.warn(
+            '[FirestoreSync] Límite de cuota alcanzado al verificar/aceptar invitación (continuando sin abortar):',
+            err instanceof Error ? err.message : String(err)
+          );
+        } else if (isFirestoreOfflineError(err)) {
+          throw err;
+        } else {
+          console.warn(
+            '[FirestoreSync] Error secundario consultando invitaciones; continuando verificación de workspace:',
+            err instanceof Error ? err.message : String(err)
+          );
+        }
       }
     }
   }
 
-  // 3. Obtener o inicializar workspace principal
+  // 3. Obtener workspace principal sin escrituras automáticas en modo Drive Directo
   try {
-    const wsSnap = await getDoc(wsRef);
+    const wsSnap = await withOfflineRetry(() => getDoc(wsRef));
     if (!wsSnap.exists()) {
-      await setDoc(wsRef, {
-        id: DEFAULT_WORKSPACE_ID,
-        name: 'Obras 132 kV - LAT El Bracho - Villa Quinteros',
-        ownerId: uid,
-        memberUids: [uid],
-        defaultDriveFolderId: DEFAULT_DRIVE_ROOT_FOLDER_ID,
-        configApiUrl: '',
-        configR2AccountId: 'e1d197bd1aa5e242733d883eab2a9322',
-        configR2Bucket: 'backup-obra-132kv',
-        notasCampo: '',
-        ultimoInforme: '',
-        megabytesR2: '0 MB',
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      });
+      if (FIRESTORE_AUTO_SYNC_WRITES) {
+        await setDoc(wsRef, {
+          id: DEFAULT_WORKSPACE_ID,
+          name: 'Obras 132 kV - LAT El Bracho - Villa Quinteros',
+          ownerId: uid,
+          memberUids: [uid],
+          defaultDriveFolderId: DEFAULT_DRIVE_ROOT_FOLDER_ID,
+          configApiUrl: '',
+          configR2AccountId: 'e1d197bd1aa5e242733d883eab2a9322',
+          configR2Bucket: 'backup-obra-132kv',
+          notasCampo: '',
+          ultimoInforme: '',
+          megabytesR2: '0 MB',
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
 
-      await setDoc(memberRef, {
-        uid,
-        workspaceId: DEFAULT_WORKSPACE_ID,
-        role: 'admin',
-        displayName,
-        addedBy: uid,
-        inviteId: '',
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      });
+        const mInitSnap = await getDoc(memberRef);
+        if (!mInitSnap.exists()) {
+          await setDoc(memberRef, {
+            uid,
+            workspaceId: DEFAULT_WORKSPACE_ID,
+            role: 'admin',
+            displayName,
+            addedBy: uid,
+            inviteId: '',
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          });
+        }
+      }
 
       return {
         workspaceId: DEFAULT_WORKSPACE_ID,
         uid,
         email,
-        role: 'admin',
+        role: isBootAdmin ? 'admin' : 'engineer',
         memberUids: [uid],
         workspaceExists: false,
       };
@@ -224,27 +420,53 @@ export async function bootstrapWorkspaceForUser(user: User): Promise<WorkspaceSe
 
     if (!memberUids.includes(uid)) {
       memberUids = clampMemberUids(memberUids, uid);
-      await updateDoc(wsRef, {
-        memberUids,
-        updatedAt: serverTimestamp(),
-      });
+      if (FIRESTORE_AUTO_SYNC_WRITES) {
+        try {
+          await updateDoc(wsRef, {
+            memberUids,
+            updatedAt: serverTimestamp(),
+          });
+        } catch (updErr) {
+          if (isFirestoreQuotaError(updErr)) {
+            console.warn(
+              '[FirestoreSync] Límite de cuota alcanzado al agregar memberUid al workspace (continuando):',
+              updErr instanceof Error ? updErr.message : String(updErr)
+            );
+          } else {
+            throw updErr;
+          }
+        }
+      }
     }
 
-    const mSnap = await getDoc(memberRef);
     let role: 'admin' | 'engineer' = isBootAdmin ? 'admin' : 'engineer';
-    if (!mSnap.exists()) {
-      await setDoc(memberRef, {
-        uid,
-        workspaceId: DEFAULT_WORKSPACE_ID,
-        role,
-        displayName,
-        addedBy: clampStr(wsData.ownerId || uid, 128),
-        inviteId: '',
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      });
-    } else {
-      role = mSnap.data()?.role === 'admin' || isBootAdmin ? 'admin' : 'engineer';
+    try {
+      const mSnap = await getDoc(memberRef);
+      if (!mSnap.exists()) {
+        if (FIRESTORE_AUTO_SYNC_WRITES) {
+          await setDoc(memberRef, {
+            uid,
+            workspaceId: DEFAULT_WORKSPACE_ID,
+            role,
+            displayName,
+            addedBy: clampStr(wsData.ownerId || uid, 128),
+            inviteId: '',
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          });
+        }
+      } else {
+        role = mSnap.data()?.role === 'admin' || isBootAdmin ? 'admin' : 'engineer';
+      }
+    } catch (memberErr) {
+      if (isFirestoreQuotaError(memberErr)) {
+        console.warn(
+          '[FirestoreSync] Límite de cuota alcanzado al sincronizar registro de miembro (continuando):',
+          memberErr instanceof Error ? memberErr.message : String(memberErr)
+        );
+      } else {
+        throw memberErr;
+      }
     }
 
     return {
@@ -256,7 +478,32 @@ export async function bootstrapWorkspaceForUser(user: User): Promise<WorkspaceSe
       workspaceExists: true,
     };
   } catch (err) {
-    handleFirestoreError(err, OperationType.WRITE, `workspaces/${DEFAULT_WORKSPACE_ID}`);
+    if (isFirestoreQuotaError(err)) {
+      console.warn(
+        '[FirestoreSync] Límite de cuota alcanzado en workspace; retornando sesión activa sin interrumpir la app:',
+        err instanceof Error ? err.message : String(err)
+      );
+      return {
+        workspaceId: DEFAULT_WORKSPACE_ID,
+        uid,
+        email,
+        role: isBootAdmin ? 'admin' : 'engineer',
+        memberUids: [uid],
+        workspaceExists: true,
+      };
+    }
+    if (isFirestoreOfflineError(err)) throw err;
+    handleFirestoreError(err, OperationType.WRITE, `workspaces/${DEFAULT_WORKSPACE_ID}`, {
+      secondary: true,
+    });
+    return {
+      workspaceId: DEFAULT_WORKSPACE_ID,
+      uid,
+      email,
+      role: isBootAdmin ? 'admin' : 'engineer',
+      memberUids: [uid],
+      workspaceExists: true,
+    };
   }
 }
 
@@ -293,7 +540,8 @@ export async function invitarColaboradorWorkspace(params: {
     });
     return inviteId;
   } catch (err) {
-    handleFirestoreError(err, OperationType.WRITE, invPath);
+    handleFirestoreError(err, OperationType.WRITE, invPath, { secondary: true });
+    return inviteId;
   }
 }
 
@@ -325,7 +573,8 @@ export async function listarInvitacionesWorkspace(
         return a.invitedEmail.localeCompare(b.invitedEmail);
       });
   } catch (err) {
-    handleFirestoreError(err, OperationType.LIST, invPath);
+    handleFirestoreError(err, OperationType.LIST, invPath, { secondary: true });
+    return [];
   }
 }
 
@@ -352,6 +601,7 @@ export async function syncWorkspaceSettingsFields(
     defaultDriveFolderId?: string;
   }
 ) {
+  assertFirestoreWriteReady('workspace settings');
   const wsPath = `workspaces/${session.workspaceId}`;
   const wsRef = doc(db, 'workspaces', session.workspaceId);
   const payload: Record<string, any> = {
@@ -391,6 +641,7 @@ async function upsertDocCollection<T extends Record<string, any>>(params: {
   knownCreatedAt?: Map<string, Timestamp>;
 }) {
   const { session, subcollection, docId, dataFields, knownCreatedAt } = params;
+  assertFirestoreWriteReady(`upsert ${subcollection}`);
   const safeId = sanitizeFirestoreId(docId);
   const fullPath = `workspaces/${session.workspaceId}/${subcollection}/${safeId}`;
   const docRef = doc(db, 'workspaces', session.workspaceId, subcollection, safeId);
@@ -436,6 +687,7 @@ export async function deleteWorkspaceSubdoc(
   subcollection: string,
   docId: string
 ) {
+  assertFirestoreWriteReady(`delete ${subcollection}`);
   const safeId = sanitizeFirestoreId(docId);
   const fullPath = `workspaces/${session.workspaceId}/${subcollection}/${safeId}`;
   try {
@@ -459,14 +711,18 @@ function buildHitoFields(h: Hito) {
 }
 
 function buildPlanoFields(p: Plano) {
+  const estadoNormalizado =
+    p.emitido === false && (!p.estado || !String(p.estado).trim())
+      ? 'Pendiente de Emisión'
+      : p.estado || '';
   return {
     codigo: clampStr(p.codigo || 'SIN-COD', 80),
     descripcion: clampStr(p.descripcion || '', 400),
     disciplina: clampStr(p.disciplina || '', 120),
     revision: clampStr(p.revision || '', 32),
     proyecto: clampStr(p.proyecto || '', 120),
-    estado: clampStr(p.estado || '', 64),
-    selloApc: Boolean(p.selloApc),
+    estado: clampStr(estadoNormalizado, 64),
+    selloApc: p.emitido === false ? false : Boolean(p.selloApc),
     urlDrive: clampStr(p.urlDrive || '', 500),
     urlR2: clampStr(p.urlR2 || '', 500),
     fecha: clampStr(p.fecha || p.fechaDocumento || p.fechaSubida || '', 40),
@@ -611,6 +867,8 @@ export async function syncHitosCollectionToFirestore(
   nuevosHitos: Hito[],
   anterioresHitos: Hito[]
 ) {
+  assertFirestoreWriteReady('hitos');
+  if (!Array.isArray(nuevosHitos) || nuevosHitos.length === 0) return;
   const newIds = new Set(nuevosHitos.map(h => sanitizeFirestoreId(h.id)));
   for (const h of nuevosHitos) {
     await upsertDocCollection({
@@ -630,18 +888,54 @@ export async function syncHitosCollectionToFirestore(
 
 export async function syncPlanosCollectionToFirestore(
   session: WorkspaceSessionInfo,
-  planos: Plano[]
+  planos: Plano[],
+  options?: { manual?: boolean }
 ) {
+  if (!FIRESTORE_AUTO_SYNC_WRITES && !options?.manual) {
+    return;
+  }
+  assertFirestoreWriteReady('planos');
+  if (!Array.isArray(planos) || planos.length === 0) {
+    console.warn('[FirestoreSync] Se omitió sync de planos porque la lista recibida está vacía.');
+    return;
+  }
+
+  const planosValidos = planos.filter(
+    p => p && typeof p.codigo === 'string' && p.codigo.trim().length > 0
+  );
+  if (planosValidos.length === 0) {
+    console.warn('[FirestoreSync] Se omitió sync de planos porque no hay códigos válidos.');
+    return;
+  }
+
   const memberUids = clampMemberUids(session.memberUids, session.uid);
-  // Usar chunks de batch (<= 250 ops por batch) para sincronizar catálogo rápido
-  const existentesSnap = await getDocs(
-    query(
-      collection(db, 'workspaces', session.workspaceId, 'planos'),
-      where('memberUids', 'array-contains', session.uid)
-    )
-  ).catch(() => null);
+  // Leer únicamente desde el servidor antes de permitir eliminaciones o sobrescrituras
+  let existentesSnap: Awaited<ReturnType<typeof getDocsFromServer>> | null = null;
+  try {
+    existentesSnap = await getDocsFromServer(
+      query(
+        collection(db, 'workspaces', session.workspaceId, 'planos'),
+        where('memberUids', 'array-contains', session.uid)
+      )
+    );
+  } catch (err) {
+    reportFirestoreNetworkError(err, 'planos server check');
+    if (isFirestoreOfflineError(err)) {
+      throw err;
+    }
+    existentesSnap = null;
+  }
+
+  if (existentesSnap && existentesSnap.metadata.fromCache) {
+    reportFirestoreSnapshotState({ fromCache: true });
+    throw new Error(
+      'Lectura de planos provino de caché offline; escritura automática en Firestore bloqueada.'
+    );
+  }
+
   const existentesIds = new Set<string>(existentesSnap ? existentesSnap.docs.map(d => d.id) : []);
 
+  const targetIds = new Set<string>();
   let batch = writeBatch(db);
   let ops = 0;
 
@@ -653,8 +947,9 @@ export async function syncPlanosCollectionToFirestore(
     }
   };
 
-  for (const p of planos) {
+  for (const p of planosValidos) {
     const safeId = sanitizeFirestoreId(p.codigo || p.descripcion, 'plano');
+    targetIds.add(safeId);
     const docRef = doc(db, 'workspaces', session.workspaceId, 'planos', safeId);
     const fields = buildPlanoFields(p);
     if (existentesIds.has(safeId)) {
@@ -678,6 +973,18 @@ export async function syncPlanosCollectionToFirestore(
     await commitIfNeeded();
   }
 
+  // Solo eliminar huérfanos si la lectura previa del servidor fue confirmada y no vacía
+  if (existentesSnap && !existentesSnap.metadata.fromCache) {
+    for (const oldId of existentesIds) {
+      if (!targetIds.has(oldId)) {
+        const oldRef = doc(db, 'workspaces', session.workspaceId, 'planos', oldId);
+        batch.delete(oldRef);
+        ops++;
+        await commitIfNeeded();
+      }
+    }
+  }
+
   if (ops > 0) {
     await batch.commit();
   }
@@ -686,8 +993,14 @@ export async function syncPlanosCollectionToFirestore(
 export async function syncInterferenciasCollectionToFirestore(
   session: WorkspaceSessionInfo,
   nuevas: Interferencia[],
-  anteriores: Interferencia[]
+  anteriores: Interferencia[],
+  options?: { manual?: boolean }
 ) {
+  if (!FIRESTORE_AUTO_SYNC_WRITES && !options?.manual) {
+    return;
+  }
+  assertFirestoreWriteReady('interferencias');
+  if (!Array.isArray(nuevas)) return;
   const newIds = new Set<string>();
   for (let i = 0; i < nuevas.length; i++) {
     const item = nuevas[i];
@@ -701,10 +1014,12 @@ export async function syncInterferenciasCollectionToFirestore(
     });
   }
 
-  for (const prev of anteriores) {
-    const prevId = sanitizeFirestoreId(prev.id || prev.carpetaDriveId || prev.empresa || '', 'int');
-    if (prevId && !newIds.has(prevId)) {
-      await deleteWorkspaceSubdoc(session, 'interferencias', prevId);
+  if (nuevas.length > 0) {
+    for (const prev of anteriores) {
+      const prevId = sanitizeFirestoreId(prev.id || prev.carpetaDriveId || prev.empresa || '', 'int');
+      if (prevId && !newIds.has(prevId)) {
+        await deleteWorkspaceSubdoc(session, 'interferencias', prevId);
+      }
     }
   }
 }
@@ -871,11 +1186,14 @@ export async function backfillWorkspaceMemberUids(
   session: WorkspaceSessionInfo,
   latestMemberUids: string[]
 ): Promise<number> {
+  if (!FIRESTORE_AUTO_SYNC_WRITES) return 0;
+  if (!isFirestoreSafeForWrite()) return 0;
   const targetUids = clampMemberUids(latestMemberUids, session.uid);
   if (targetUids.length <= 1) return 0;
 
   let actualizados = 0;
   for (const sub of BACKFILL_SUBCOLLECTIONS) {
+    if (!isFirestoreSafeForWrite()) break;
     try {
       const snap = await getDocs(
         query(
@@ -883,7 +1201,7 @@ export async function backfillWorkspaceMemberUids(
           where('memberUids', 'array-contains', session.uid)
         )
       );
-      if (snap.empty) continue;
+      if (snap.empty || snap.metadata.fromCache) continue;
 
       let batch = writeBatch(db);
       let ops = 0;
@@ -929,8 +1247,14 @@ export async function syncNotaLibroToFirestore(session: WorkspaceSessionInfo, no
 export async function syncNotasLibroCollectionToFirestore(
   session: WorkspaceSessionInfo,
   nuevas: NotaLibro[],
-  anteriores: NotaLibro[]
+  anteriores: NotaLibro[],
+  options?: { manual?: boolean }
 ) {
+  if (!FIRESTORE_AUTO_SYNC_WRITES && !options?.manual) {
+    return;
+  }
+  assertFirestoreWriteReady('notas_libro');
+  if (!Array.isArray(nuevas) || nuevas.length === 0) return;
   const newIds = new Set<string>();
   for (const item of nuevas) {
     const safeId = sanitizeFirestoreId(item.id, 'nl');
@@ -950,18 +1274,26 @@ export async function syncNotasLibroCollectionToFirestore(
   }
 }
 
+export interface SnapshotSyncMeta {
+  fromCache: boolean;
+  hasPendingWrites: boolean;
+}
+
 export interface WorkspaceSyncCallbacks {
-  onWorkspaceFields: (data: {
-    config: Partial<AppConfig>;
-    notasCampo: string;
-    ultimoInforme: string;
-    megabytesR2: string;
-    defaultDriveFolderId: string;
-    memberUids: string[];
-  }) => void;
-  onHitos: (items: Hito[]) => void;
-  onPlanos: (items: Plano[]) => void;
-  onInterferencias: (items: Interferencia[]) => void;
+  onWorkspaceFields: (
+    data: {
+      config: Partial<AppConfig>;
+      notasCampo: string;
+      ultimoInforme: string;
+      megabytesR2: string;
+      defaultDriveFolderId: string;
+      memberUids: string[];
+    },
+    meta?: SnapshotSyncMeta
+  ) => void;
+  onHitos: (items: Hito[], meta?: SnapshotSyncMeta) => void;
+  onPlanos: (items: Plano[], meta?: SnapshotSyncMeta) => void;
+  onInterferencias: (items: Interferencia[], meta?: SnapshotSyncMeta) => void;
   onPliegos: (items: PliegoReal[]) => void;
   onMinutas: (items: MinutaReunion[]) => void;
   onCompromisos: (items: CompromisoMinuta[]) => void;
@@ -969,7 +1301,7 @@ export interface WorkspaceSyncCallbacks {
   onFotosCampo: (items: FotoCampo[]) => void;
   onAudiosCampo?: (items: NotaAudio[]) => void;
   onChatAdjuntos?: (items: ChatAdjuntoPdf[]) => void;
-  onNotasLibro: (items: NotaLibro[]) => void;
+  onNotasLibro: (items: NotaLibro[], meta?: SnapshotSyncMeta) => void;
 }
 
 export function subscribeWorkspaceRealtime(
@@ -978,6 +1310,18 @@ export function subscribeWorkspaceRealtime(
 ): () => void {
   const { workspaceId, uid } = session;
   const unsubscribers: Array<() => void> = [];
+
+  // Monitor oficial de sincronización de snapshots contra el servidor Firestore
+  try {
+    unsubscribers.push(
+      onSnapshotsInSync(db, () => {
+        if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
+        reportFirestoreSnapshotState({ fromCache: false, hasPendingWrites: false });
+      })
+    );
+  } catch (err) {
+    console.warn('[FirestoreSync] No se pudo suscribir a onSnapshotsInSync:', err);
+  }
 
   // Reconstruir pliegos + chunks en tiempo real
   let latestPliegoDocs: any[] = [];
@@ -1014,30 +1358,51 @@ export function subscribeWorkspaceRealtime(
   unsubscribers.push(
     onSnapshot(
       doc(db, 'workspaces', workspaceId),
+      { includeMetadataChanges: true },
       snap => {
+        const meta: SnapshotSyncMeta = {
+          fromCache: snap.metadata.fromCache,
+          hasPendingWrites: snap.metadata.hasPendingWrites,
+        };
+        reportFirestoreSnapshotState(meta);
         if (!snap.exists()) return;
         const d = snap.data();
-        callbacks.onWorkspaceFields({
-          config: {
-            apiUrl: d.configApiUrl || '',
-            r2AccountId: d.configR2AccountId || 'e1d197bd1aa5e242733d883eab2a9322',
-            r2Bucket: d.configR2Bucket || 'backup-obra-132kv',
+        callbacks.onWorkspaceFields(
+          {
+            config: {
+              apiUrl: d.configApiUrl || '',
+              r2AccountId: d.configR2AccountId || 'e1d197bd1aa5e242733d883eab2a9322',
+              r2Bucket: d.configR2Bucket || 'backup-obra-132kv',
+            },
+            notasCampo: typeof d.notasCampo === 'string' ? d.notasCampo : '',
+            ultimoInforme: typeof d.ultimoInforme === 'string' ? d.ultimoInforme : '',
+            megabytesR2: typeof d.megabytesR2 === 'string' ? d.megabytesR2 : '0 MB',
+            defaultDriveFolderId: typeof d.defaultDriveFolderId === 'string' ? d.defaultDriveFolderId : '',
+            memberUids: Array.isArray(d.memberUids) ? d.memberUids : [uid],
           },
-          notasCampo: typeof d.notasCampo === 'string' ? d.notasCampo : '',
-          ultimoInforme: typeof d.ultimoInforme === 'string' ? d.ultimoInforme : '',
-          megabytesR2: typeof d.megabytesR2 === 'string' ? d.megabytesR2 : '0 MB',
-          defaultDriveFolderId: typeof d.defaultDriveFolderId === 'string' ? d.defaultDriveFolderId : '',
-          memberUids: Array.isArray(d.memberUids) ? d.memberUids : [uid],
-        });
+          meta
+        );
       },
-      error => handleFirestoreError(error, OperationType.GET, wsPath)
+      error => {
+        if (isFirestoreQuotaError(error)) {
+          console.warn(`[FirestoreSync] Listener en espera por límite de cuota (${wsPath})`);
+          reportFirestoreSnapshotState({ fromCache: true, hasPendingWrites: false });
+          return;
+        }
+        reportFirestoreNetworkError(error, wsPath);
+        if (isFirestoreOfflineError(error)) {
+          console.warn(`[FirestoreSync] Listener pausado sin red (${wsPath})`);
+          return;
+        }
+        handleFirestoreError(error, OperationType.GET, wsPath);
+      }
     )
   );
 
   // Helper genérico para subcolecciones con query filtrada por memberUids
   const listenSubcollection = (
     sub: string,
-    handler: (docs: Array<Record<string, any>>) => void
+    handler: (docs: Array<Record<string, any>>, meta: SnapshotSyncMeta) => void
   ) => {
     const pathStr = `workspaces/${workspaceId}/${sub}`;
     const qRef = query(
@@ -1047,15 +1412,36 @@ export function subscribeWorkspaceRealtime(
     unsubscribers.push(
       onSnapshot(
         qRef,
+        { includeMetadataChanges: true },
         snap => {
-          handler(snap.docs.map(d => ({ ...d.data(), id: d.id })));
+          const meta: SnapshotSyncMeta = {
+            fromCache: snap.metadata.fromCache,
+            hasPendingWrites: snap.metadata.hasPendingWrites,
+          };
+          reportFirestoreSnapshotState(meta);
+          handler(
+            snap.docs.map(d => ({ ...d.data(), id: d.id })),
+            meta
+          );
         },
-        error => handleFirestoreError(error, OperationType.LIST, pathStr)
+        error => {
+          if (isFirestoreQuotaError(error)) {
+            console.warn(`[FirestoreSync] Listener en espera por límite de cuota (${pathStr})`);
+            reportFirestoreSnapshotState({ fromCache: true, hasPendingWrites: false });
+            return;
+          }
+          reportFirestoreNetworkError(error, pathStr);
+          if (isFirestoreOfflineError(error)) {
+            console.warn(`[FirestoreSync] Listener pausado sin red (${pathStr})`);
+            return;
+          }
+          handleFirestoreError(error, OperationType.LIST, pathStr);
+        }
       )
     );
   };
 
-  listenSubcollection('hitos', docs => {
+  listenSubcollection('hitos', (docs, meta) => {
     if (docs.length === 0) return;
     const hitos: Hito[] = docs
       .map(d => ({
@@ -1070,27 +1456,39 @@ export function subscribeWorkspaceRealtime(
         planosRequeridos: Array.isArray(d.planosRequeridos) ? d.planosRequeridos : [],
       }))
       .sort((a, b) => (a.fechaObjetivo || '').localeCompare(b.fechaObjetivo || ''));
-    callbacks.onHitos(hitos);
+    callbacks.onHitos(hitos, meta);
   });
 
-  listenSubcollection('planos', docs => {
+  listenSubcollection('planos', (docs, meta) => {
     if (docs.length === 0) return;
-    const planos: Plano[] = docs.map(d => ({
-      codigo: d.codigo || d.id,
-      descripcion: d.descripcion || '',
-      disciplina: d.disciplina || '',
-      revision: d.revision || '',
-      proyecto: d.proyecto || '',
-      estado: d.estado || '',
-      selloApc: Boolean(d.selloApc),
-      urlDrive: d.urlDrive || '',
-      urlR2: d.urlR2 || '',
-      fecha: d.fecha || '',
-    }));
-    callbacks.onPlanos(planos);
+    const planos: Plano[] = docs.map(d => {
+      const est = String(d.estado || '').trim();
+      const estNorm = est.toLowerCase();
+      const esPend =
+        estNorm.includes('pendiente de emisi') ||
+        estNorm.includes('sin emitir') ||
+        estNorm.includes('no emitido') ||
+        estNorm.includes('a emitir') ||
+        estNorm.includes('por emitir');
+      return {
+        codigo: d.codigo || d.id,
+        descripcion: d.descripcion || '',
+        disciplina: d.disciplina || '',
+        revision: d.revision || '',
+        proyecto: d.proyecto || '',
+        estado: est,
+        selloApc: esPend ? false : Boolean(d.selloApc),
+        emitido: esPend ? false : undefined,
+        urlDrive: d.urlDrive || '',
+        urlR2: d.urlR2 || '',
+        fecha: d.fecha || '',
+      };
+    });
+    callbacks.onPlanos(planos, meta);
   });
 
-  listenSubcollection('interferencias', docs => {
+  listenSubcollection('interferencias', (docs, meta) => {
+    if (docs.length === 0 && meta.fromCache) return;
     const lista: Interferencia[] = docs.map(d => ({
       id: d.id,
       empresa: d.empresa || '',
@@ -1110,7 +1508,7 @@ export function subscribeWorkspaceRealtime(
       archivosCarpetaCount: Number(d.archivosCarpetaCount || 0),
       documentosLeidos: Array.isArray(d.documentosLeidos) ? d.documentosLeidos : [],
     }));
-    callbacks.onInterferencias(lista);
+    callbacks.onInterferencias(lista, meta);
   });
 
   listenSubcollection('pliegos', docs => {
@@ -1240,7 +1638,8 @@ export function subscribeWorkspaceRealtime(
     });
   }
 
-  listenSubcollection('notas_libro', docs => {
+  listenSubcollection('notas_libro', (docs, meta) => {
+    if (docs.length === 0 && meta.fromCache) return;
     const notasLibro: NotaLibro[] = docs
       .map(d => ({
         id: d.id,
@@ -1272,7 +1671,7 @@ export function subscribeWorkspaceRealtime(
         manualOverride: Boolean(d.manualOverride),
       }))
       .sort((a, b) => (b.fecha || '').localeCompare(a.fecha || ''));
-    callbacks.onNotasLibro(notasLibro);
+    callbacks.onNotasLibro(notasLibro, meta);
   });
 
   return () => {
@@ -1354,6 +1753,7 @@ export async function setWorkspaceIAControl(
   session: WorkspaceSessionInfo,
   state: WorkspaceIAControlState
 ): Promise<void> {
+  assertFirestoreWriteReady('ia_control');
   const safeWsId = sanitizeFirestoreId(session.workspaceId, 'ws');
   const controlPath = `workspaces/${safeWsId}/config/ia_control`;
   const controlRef = doc(db, 'workspaces', safeWsId, 'config', 'ia_control');
@@ -1434,6 +1834,7 @@ export async function createChatThreadDoc(params: {
     return safeThreadId;
   } catch (err) {
     handleFirestoreError(err, OperationType.CREATE, pathStr);
+    return safeThreadId;
   }
 }
 
@@ -1469,6 +1870,10 @@ export function subscribeChatThreads(
       onChange(threads);
     },
     err => {
+      if (isFirestoreOfflineError(err) || isFirestoreQuotaError(err)) {
+        if (onError) onError(err);
+        return;
+      }
       try {
         handleFirestoreError(err, OperationType.LIST, pathStr);
       } catch (wrapped) {
@@ -1524,6 +1929,10 @@ export function subscribeChatThreadMessages(
       onChange(msgs);
     },
     err => {
+      if (isFirestoreOfflineError(err) || isFirestoreQuotaError(err)) {
+        if (onError) onError(err);
+        return;
+      }
       try {
         handleFirestoreError(err, OperationType.LIST, pathStr);
       } catch (wrapped) {

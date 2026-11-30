@@ -101,6 +101,7 @@ async function driveFetchJson<T>(url: string, accessToken: string): Promise<T> {
     headers: {
       Authorization: `Bearer ${accessToken}`,
     },
+    signal: AbortSignal.timeout(15000),
   });
   const rawText = await res.text().catch(() => '');
   if (!res.ok) {
@@ -227,6 +228,7 @@ async function descargarContenidoArchivoDrive(
     )}/export?mimeType=text/plain&supportsAllDrives=true`;
     const res = await fetch(exportUrl, {
       headers: { Authorization: `Bearer ${accessToken}` },
+      signal: AbortSignal.timeout(15000),
     });
     if (res.ok) {
       const ab = await res.arrayBuffer();
@@ -242,6 +244,7 @@ async function descargarContenidoArchivoDrive(
     )}/export?mimeType=application/pdf&supportsAllDrives=true`;
     const resPdf = await fetch(exportPdfUrl, {
       headers: { Authorization: `Bearer ${accessToken}` },
+      signal: AbortSignal.timeout(18000),
     });
     if (!resPdf.ok) {
       throw new Error(`No se pudo exportar Google Doc "${file.name}" (HTTP ${resPdf.status})`);
@@ -259,6 +262,7 @@ async function descargarContenidoArchivoDrive(
   )}?alt=media&supportsAllDrives=true`;
   const res = await fetch(mediaUrl, {
     headers: { Authorization: `Bearer ${accessToken}` },
+    signal: AbortSignal.timeout(20000),
   });
   if (!res.ok) {
     throw new Error(`No se pudo descargar "${file.name}" (HTTP ${res.status})`);
@@ -317,7 +321,7 @@ export async function sincronizarMinutasDesdeGoogleDrive(params: {
   const {
     accessToken,
     folderId = DEFAULT_DRIVE_ROOT_FOLDER_ID,
-    buscarEnTodoDrive = true,
+    buscarEnTodoDrive = false,
     minutasExistentes,
     ai,
     model,
@@ -396,8 +400,8 @@ export async function sincronizarMinutasDesdeGoogleDrive(params: {
     console.warn(`[DriveMinutas] Aviso recorriendo carpeta ${carpetaRaizId}:`, err?.message || err);
   }
 
-  // 2. Búsqueda complementaria global en Drive (para minutas compartidas fuera de la carpeta raíz o si no hubo hits)
-  if (buscarEnTodoDrive || candidatosMap.size === 0) {
+  // 2. Búsqueda complementaria global en Drive únicamente si se solicita de forma explícita
+  if (buscarEnTodoDrive) {
     const globales = await buscarMinutasGlobalesEnDrive(accessToken);
     for (const g of globales) {
       if (!candidatosMap.has(g.file.id)) {
