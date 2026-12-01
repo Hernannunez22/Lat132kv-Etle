@@ -99,7 +99,6 @@ function esArchivoSoportadoCruce(file: DriveFileItem): boolean {
 async function driveFetchJson<T>(url: string, accessToken: string): Promise<T> {
   const res = await fetch(url, {
     headers: { Authorization: `Bearer ${accessToken}` },
-    signal: AbortSignal.timeout(15000),
   });
   const rawText = await res.text().catch(() => '');
   if (!res.ok) {
@@ -211,6 +210,24 @@ async function ubicarCarpetaInterferencias(
   } catch (err: any) {
     if (err?.status === 401 || err?.status === 403) throw err;
     console.warn('[DriveInterferencias] Aviso ubicando carpeta en raíz:', err?.message || err);
+  }
+
+  // Fallback global en todo Drive accesible
+  try {
+    const q = encodeURIComponent(
+      `mimeType = '${MIME_FOLDER}' and trashed = false and (name contains 'interferenc' or name contains 'Interferenc' or name contains 'INTERFERENC')`
+    );
+    const fields = encodeURIComponent('files(id,name,mimeType,modifiedTime)');
+    const res = await driveFetchJson<{ files?: DriveFileItem[] }>(
+      `https://www.googleapis.com/drive/v3/files?q=${q}&fields=${fields}&pageSize=20&supportsAllDrives=true&includeItemsFromAllDrives=true`,
+      accessToken
+    );
+    const carpetas = res.files || [];
+    const exact = carpetas.find(f => normalizar(f.name) === 'interferencias');
+    if (exact) return { id: exact.id, name: exact.name };
+    if (carpetas[0]) return { id: carpetas[0].id, name: carpetas[0].name };
+  } catch (err: any) {
+    if (err?.status === 401 || err?.status === 403) throw err;
   }
 
   return null;
@@ -339,10 +356,7 @@ async function descargarYExtraerTextoArchivoCruce(
       `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(
         file.id
       )}/export?mimeType=text/plain&supportsAllDrives=true`,
-      {
-        headers: { Authorization: `Bearer ${accessToken}` },
-        signal: AbortSignal.timeout(15000),
-      }
+      { headers: { Authorization: `Bearer ${accessToken}` } }
     );
     if (res.ok) {
       return (await res.text()).trim();
@@ -354,10 +368,7 @@ async function descargarYExtraerTextoArchivoCruce(
       `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(
         file.id
       )}/export?mimeType=text/csv&supportsAllDrives=true`,
-      {
-        headers: { Authorization: `Bearer ${accessToken}` },
-        signal: AbortSignal.timeout(15000),
-      }
+      { headers: { Authorization: `Bearer ${accessToken}` } }
     );
     if (res.ok) {
       return (await res.text()).trim();
@@ -373,10 +384,7 @@ async function descargarYExtraerTextoArchivoCruce(
     `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(
       file.id
     )}?alt=media&supportsAllDrives=true`,
-    {
-      headers: { Authorization: `Bearer ${accessToken}` },
-      signal: AbortSignal.timeout(20000),
-    }
+    { headers: { Authorization: `Bearer ${accessToken}` } }
   );
   if (!resMedia.ok) {
     throw new Error(`No se pudo descargar "${file.name}" (HTTP ${resMedia.status})`);

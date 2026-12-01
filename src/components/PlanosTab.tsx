@@ -1,13 +1,14 @@
-import React, { useState, useEffect, useMemo } from 'react';
-import { useApp } from '../context/AppContext';
+import React, { startTransition, useDeferredValue, useEffect, useMemo, useRef, useState } from 'react';
+import { useUI } from '../context/UIContext';
+import { useObra } from '../context/ObraContext';
+import { useAuth } from '../context/AuthContext';
+import { useDrive } from '../context/DriveContext';
+import { useChat } from '../context/ChatContext';
 import { matchPlanoFrente } from '../data/initialData';
 import type { EquipamientoAprobadoItem, FiltroEstadoPlano, NotaLibro, Plano } from '../types';
 import {
   baseCodigoPlano,
-  calcularMetricasEmisionYAprobacion,
-  consolidarCatalogoPlanos,
   evaluarAprobacionPlano,
-  extraerEquipamientoAprobado,
   obtenerCodigoDisplayOS,
   type EvaluacionAprobacionPlano,
 } from '../utils/planoAprobacion';
@@ -36,7 +37,7 @@ import {
 } from 'lucide-react';
 
 const FRENTES_FILTROS = ['TODOS', 'LAT', 'Leales', 'Villa Quinteros', 'Bracho'];
-const PAGE_SIZE = 40;
+const PAGE_SIZE = 30;
 
 function parseFechaPlanoMs(fecha?: string): number | null {
   if (!fecha) return null;
@@ -56,36 +57,35 @@ function parseFechaPlanoMs(fecha?: string): number | null {
 
 export const PlanosTab: React.FC = () => {
   const {
-    planos,
-    notasLibro,
-    driveDocs,
-    totalPlanificados,
-    planificadosPorFrente,
-    elencosMeta,
     selectedFrenteFilter,
     setSelectedFrenteFilter,
     selectedEstadoPlanoFilter,
     setSelectedEstadoPlanoFilter,
     selectedPlanosSubVista,
     setSelectedPlanosSubVista,
-    config,
-    sendChatMessage,
     setActiveTab,
-    hasDriveToken,
-    driveFolderId,
-    conectarGoogleDriveChat,
+  } = useUI();
+
+  const {
+    planosConsolidados,
+    evaluacionesPlanosMap: evaluacionesPorPlano,
+    equipamientoLista,
+    notasLibro,
     sincronizarNotasLibroDrive,
-    sincronizarElencosDrive,
-  } = useApp();
+  } = useObra();
+
+  const { config } = useAuth();
+  const { sendChatMessage } = useChat();
+  const { hasDriveToken, driveFolderId, conectarGoogleDriveChat } = useDrive();
 
   const [searchQuery, setSearchQuery] = useState('');
+  const deferredSearchQuery = useDeferredValue(searchQuery);
   const [visibleCount, setVisibleCount] = useState(PAGE_SIZE);
+  const loadMoreSentinelRef = useRef<HTMLDivElement | null>(null);
   const [mostrarHistorial, setMostrarHistorial] = useState(false);
   const [expandedNotaCodigo, setExpandedNotaCodigo] = useState<string | null>(null);
   const [sincronizandoNotas, setSincronizandoNotas] = useState(false);
   const [syncNotasAviso, setSyncNotasAviso] = useState<string | null>(null);
-  const [sincronizandoElencos, setSincronizandoElencos] = useState(false);
-  const [syncElencosError, setSyncElencosError] = useState<string | null>(null);
 
   const [planoModalState, setPlanoModalState] = useState<{
     plano: Plano;
@@ -101,25 +101,13 @@ export const PlanosTab: React.FC = () => {
 
   useEffect(() => {
     setVisibleCount(PAGE_SIZE);
-  }, [searchQuery, selectedFrenteFilter, selectedEstadoPlanoFilter]);
+  }, [deferredSearchQuery, selectedFrenteFilter, selectedEstadoPlanoFilter]);
 
   const accountId = config.r2AccountId || 'e1d197bd1aa5e242733d883eab2a9322';
   const bucketName = config.r2Bucket || 'backup-obra-132kv';
 
   const getR2FallbackUrl = (item: Plano) =>
     `https://${accountId}.r2.cloudflarestorage.com/${bucketName}/${encodeURI(item.proyecto || 'Documentación')}/${encodeURI(item.codigo)}.pdf`;
-
-  // Consolidar planos de ingeniería (excluyendo equipamiento principal de proveedores)
-  const planosConsolidados = useMemo(
-    () => consolidarCatalogoPlanos(planos, notasLibro, driveDocs),
-    [planos, notasLibro, driveDocs]
-  );
-
-  // Extraer aprobaciones y calificaciones de equipamiento principal desde Órdenes de Servicio
-  const equipamientoLista = useMemo(
-    () => extraerEquipamientoAprobado(notasLibro),
-    [notasLibro]
-  );
 
   const aprobadosEquipCount = useMemo(
     () =>
@@ -129,111 +117,52 @@ export const PlanosTab: React.FC = () => {
     [equipamientoLista]
   );
 
-  // Evaluar cada plano frente a Notas de Libro (Órdenes de Servicio) y estado del elenco
-  const evaluacionesPorPlano = useMemo(() => {
-    const map = new Map<string, EvaluacionAprobacionPlano>();
-    for (let i = 0; i < planosConsolidados.length; i++) {
-      const p = planosConsolidados[i];
-      const key = `${(p.codigo || '').trim().toUpperCase()}#${i}`;
-      map.set(key, evaluarAprobacionPlano(p, notasLibro, driveDocs));
-    }
-    return map;
-  }, [planosConsolidados, notasLibro, driveDocs]);
-
-  // Filtro base (Frente + Búsqueda) para calcular contadores reales por estado
+  // Filtro base (Frente + Búsqueda) usando catálogo y evaluaciones ya precomputadas
   const filtradosBase = useMemo(() => {
-    const q = searchQuery.toLowerCase().trim();
-    return planosConsolidados
-      .map((plano, idx) => ({
-        plano,
-        idx,
-        evalInfo:
-          evaluacionesPorPlano.get(`${(plano.codigo || '').trim().toUpperCase()}#${idx}`) ||
-          evaluarAprobacionPlano(plano, notasLibro, driveDocs),
-      }))
-      .filter(({ plano, evalInfo }) => {
-        const matchFrente = matchPlanoFrente(plano.proyecto, selectedFrenteFilter);
-        if (!matchFrente) return false;
-        if (!q) return true;
+    const q = deferredSearchQuery.toLowerCase().trim();
+    const out: Array<{ plano: Plano; idx: number; evalInfo: EvaluacionAprobacionPlano }> = [];
+    for (let idx = 0; idx < planosConsolidados.length; idx++) {
+      const plano = planosConsolidados[idx];
+      if (!matchPlanoFrente(plano.proyecto, selectedFrenteFilter, plano.codigo)) continue;
+      const evalInfo =
+        evaluacionesPorPlano.get(`${(plano.codigo || '').trim().toUpperCase()}#${idx}`) ||
+        evaluarAprobacionPlano(plano, notasLibro);
+      if (q) {
         const osCod = (evalInfo.ordenServicioCodigo || '').toLowerCase();
         const obsTxt = (evalInfo.observacionTexto || '').toLowerCase();
-        return (
+        const hit =
           (plano.codigo || '').toLowerCase().includes(q) ||
           (plano.descripcion || '').toLowerCase().includes(q) ||
           (plano.disciplina || '').toLowerCase().includes(q) ||
           (plano.revision || '').toLowerCase().includes(q) ||
           osCod.includes(q) ||
-          obsTxt.includes(q)
-        );
-      });
-  }, [planosConsolidados, evaluacionesPorPlano, notasLibro, driveDocs, selectedFrenteFilter, searchQuery]);
-
-  const metricasGlobales = useMemo(
-    () =>
-      calcularMetricasEmisionYAprobacion(planosConsolidados, notasLibro, {
-        totalPlanificados,
-        planificadosPorFrente,
-        frenteIds: ['LAT', 'Leales', 'Villa Quinteros', 'Bracho'],
-        matchFrenteFn: matchPlanoFrente,
-        driveDocs,
-      }),
-    [
-      planosConsolidados,
-      notasLibro,
-      driveDocs,
-      totalPlanificados,
-      planificadosPorFrente,
-    ]
-  );
-
-  const metricaActivaFrente =
-    selectedFrenteFilter !== 'TODOS'
-      ? metricasGlobales.porFrente[selectedFrenteFilter] || null
-      : null;
-  const resumenTieneElenco = metricaActivaFrente
-    ? metricaActivaFrente.tieneElencoMaestro
-    : metricasGlobales.tieneElencoMaestro;
-  const resumenEmitidosCount = metricaActivaFrente
-    ? metricaActivaFrente.emitidos
-    : metricasGlobales.totalEmitidos;
-  const resumenPlanificadosCount = metricaActivaFrente
-    ? metricaActivaFrente.planificados
-    : metricasGlobales.totalPlanificados;
-  const resumenPctEmision = metricaActivaFrente
-    ? String(metricaActivaFrente.pctEmision)
-    : metricasGlobales.pctEmisionGlobal;
-  const resumenPendientesElencoCount = metricaActivaFrente
-    ? metricaActivaFrente.pendientesEmision
-    : metricasGlobales.totalPendientesEmision;
+          obsTxt.includes(q);
+        if (!hit) continue;
+      }
+      out.push({ plano, idx, evalInfo });
+    }
+    return out;
+  }, [planosConsolidados, evaluacionesPorPlano, notasLibro, selectedFrenteFilter, deferredSearchQuery]);
 
   const conteosEstado = useMemo(() => {
     let aprobado = 0;
     let aprobadoConObs = 0;
     let enRevision = 0;
-    let pendienteEmision = 0;
     let conOrdenServicio = 0;
     for (const item of filtradosBase) {
-      if (item.evalInfo.esPendienteEmision) {
-        pendienteEmision++;
-      } else if (item.evalInfo.esAprobadoDirecto) {
-        aprobado++;
-      } else if (item.evalInfo.esAprobadoConObs) {
-        aprobadoConObs++;
-      } else {
-        enRevision++;
-      }
+      if (item.evalInfo.esAprobadoDirecto) aprobado++;
+      else if (item.evalInfo.esAprobadoConObs) aprobadoConObs++;
+      else enRevision++;
       if (item.evalInfo.ordenServicioAprobacion || item.evalInfo.ordenServicioCodigo) {
         conOrdenServicio++;
       }
     }
     return {
       todos: filtradosBase.length,
-      emitidosTotal: aprobado + aprobadoConObs + enRevision,
       aprobadosTodos: aprobado + aprobadoConObs,
       aprobado,
       aprobadoConObs,
       enRevision,
-      pendienteEmision,
       conOrdenServicio,
     };
   }, [filtradosBase]);
@@ -242,15 +171,13 @@ export const PlanosTab: React.FC = () => {
     return filtradosBase.filter(({ evalInfo }) => {
       switch (selectedEstadoPlanoFilter) {
         case 'aprobados_todos':
-          return evalInfo.esEmitido && evalInfo.esAprobadoOCondicional;
+          return evalInfo.esAprobadoOCondicional;
         case 'aprobado':
-          return evalInfo.esEmitido && evalInfo.esAprobadoDirecto;
+          return evalInfo.esAprobadoDirecto;
         case 'aprobado_con_observaciones':
-          return evalInfo.esEmitido && evalInfo.esAprobadoConObs;
+          return evalInfo.esAprobadoConObs;
         case 'en_revision':
-          return evalInfo.esEmitido && !evalInfo.esAprobadoOCondicional;
-        case 'pendiente_emision':
-          return evalInfo.esPendienteEmision;
+          return !evalInfo.esAprobadoOCondicional;
         case 'todos':
         default:
           return true;
@@ -258,8 +185,27 @@ export const PlanosTab: React.FC = () => {
     });
   }, [filtradosBase, selectedEstadoPlanoFilter]);
 
-  // Historial de revisiones agrupado por código base y tiempos promedio por disciplina
+  // Historial de revisiones agrupado por código base y tiempos promedio por disciplina (lazy cuando se despliega)
   const historialRevisiones = useMemo(() => {
+    if (!mostrarHistorial) {
+      return {
+        familias: [] as Array<{
+          codigoBase: string;
+          descripcion: string;
+          disciplina: string;
+          revisiones: Plano[];
+          diasEntreRevisiones: number | null;
+        }>,
+        resumenDisciplinas: [] as Array<{
+          disciplina: string;
+          total: number;
+          apc: number;
+          pctApc: number;
+          promedioDiasRev: number | null;
+        }>,
+        conMultiplesRev: 0,
+      };
+    }
     const porCodigo = new Map<string, Plano[]>();
     const disciplinaStats = new Map<
       string,
@@ -345,64 +291,71 @@ export const PlanosTab: React.FC = () => {
       resumenDisciplinas,
       conMultiplesRev: familiasOrdenadas.filter(f => f.revisiones.length > 1).length,
     };
-  }, [filtradosPorEstado]);
+  }, [filtradosPorEstado, mostrarHistorial]);
 
-  const visibles = filtradosPorEstado.slice(0, visibleCount);
+  const visibles = useMemo(
+    () => filtradosPorEstado.slice(0, visibleCount),
+    [filtradosPorEstado, visibleCount]
+  );
   const restantes = Math.max(0, filtradosPorEstado.length - visibles.length);
+
+  useEffect(() => {
+    if (restantes <= 0 || selectedPlanosSubVista !== 'planos') return;
+    const node = loadMoreSentinelRef.current;
+    if (!node || typeof IntersectionObserver === 'undefined') return;
+    const observer = new IntersectionObserver(
+      entries => {
+        if (entries[0]?.isIntersecting) {
+          startTransition(() => {
+            setVisibleCount(v => v + PAGE_SIZE);
+          });
+        }
+      },
+      { rootMargin: '280px' }
+    );
+    observer.observe(node);
+    return () => observer.disconnect();
+  }, [restantes, selectedPlanosSubVista]);
 
   const consultarPlanoEnChat = (plano: Plano, notas: NotaLibro[]) => {
     const listaCodigos = notas.map(n => `${n.codigo} (${n.estadoRespuesta})`).join(', ');
-    void sendChatMessage(
-      `Analiza la trazabilidad contractual del plano ${plano.codigo} (${plano.descripcion}, Rev ${plano.revision || 'EO'}) y sus Notas de Libro vinculadas (${listaCodigos}). Resume observaciones vigentes, si ya tiene sello APC o si falta respuesta.`
-    );
-    setActiveTab('chat');
+    window.setTimeout(() => {
+      void sendChatMessage(
+        `Analiza la trazabilidad contractual del plano ${plano.codigo} (${plano.descripcion}, Rev ${plano.revision || 'EO'}) y sus Notas de Libro vinculadas (${listaCodigos}). Resume observaciones vigentes, si ya tiene sello APC o si falta respuesta.`
+      );
+    }, 0);
+    startTransition(() => setActiveTab('chat'));
   };
 
-  const handleSincronizarNotasDrive = async () => {
+  const handleSincronizarNotasDrive = () => {
     setSincronizandoNotas(true);
     setSyncNotasAviso(null);
-    try {
-      if (!hasDriveToken) {
-        const ok = await conectarGoogleDriveChat({ forceConsent: false });
-        if (!ok) {
-          setSyncNotasAviso('Conecta Google Drive para leer las Órdenes de Servicio del Libro.');
-          return;
+    window.setTimeout(async () => {
+      try {
+        if (!hasDriveToken) {
+          const ok = await conectarGoogleDriveChat({ forceConsent: false });
+          if (!ok) {
+            setSyncNotasAviso('Conecta Google Drive para leer las Órdenes de Servicio del Libro.');
+            return;
+          }
         }
+        const res = await sincronizarNotasLibroDrive({ folderId: driveFolderId });
+        setSyncNotasAviso(
+          `Sincronizadas ${res.notasLibro.length} nota(s) de Libro desde "${res.carpetaRaizNombre}".`
+        );
+      } catch (err: any) {
+        setSyncNotasAviso(err?.message || 'No se pudieron sincronizar las notas desde Google Drive.');
+      } finally {
+        setSincronizandoNotas(false);
       }
-      const res = await sincronizarNotasLibroDrive({ folderId: driveFolderId });
-      setSyncNotasAviso(
-        `Sincronizadas ${res.notasLibro.length} nota(s) de Libro desde "${res.carpetaRaizNombre}".`
-      );
-    } catch (err: any) {
-      setSyncNotasAviso(err?.message || 'No se pudieron sincronizar las notas desde Google Drive.');
-    } finally {
-      setSincronizandoNotas(false);
-    }
-  };
-
-  const handleSincronizarElencos = async () => {
-    setSincronizandoElencos(true);
-    setSyncElencosError(null);
-    setSyncNotasAviso(null);
-    try {
-      const res = await sincronizarElencosDrive();
-      setSyncNotasAviso(
-        `Elenco Drive actualizado: ${res.totalEmitidos}/${res.totalPlanificados} emitidos (${res.totalPendientes} pendientes).`
-      );
-    } catch (err: any) {
-      setSyncElencosError(
-        err?.message || 'Error al leer Elencos desde Google Drive. Datos anteriores conservados.'
-      );
-    } finally {
-      setSincronizandoElencos(false);
-    }
+    }, 0);
   };
 
   const filtrosEstadoLista: Array<{
     id: FiltroEstadoPlano;
     label: string;
     count: number;
-    tone: 'neutral' | 'allApproved' | 'approved' | 'obs' | 'pending' | 'unissued';
+    tone: 'neutral' | 'allApproved' | 'approved' | 'obs' | 'pending';
   }> = [
     { id: 'todos', label: 'Todos', count: conteosEstado.todos, tone: 'neutral' },
     {
@@ -419,17 +372,11 @@ export const PlanosTab: React.FC = () => {
       tone: 'obs',
     },
     { id: 'en_revision', label: 'En Revisión', count: conteosEstado.enRevision, tone: 'pending' },
-    {
-      id: 'pendiente_emision',
-      label: 'Pendientes de Emisión',
-      count: conteosEstado.pendienteEmision,
-      tone: 'unissued',
-    },
   ];
 
   const getFiltroEstadoClasses = (
     active: boolean,
-    tone: 'neutral' | 'allApproved' | 'approved' | 'obs' | 'pending' | 'unissued'
+    tone: 'neutral' | 'allApproved' | 'approved' | 'obs' | 'pending'
   ) => {
     if (!active) {
       return 'bg-slate-800/80 hover:bg-slate-700 text-slate-300 border border-slate-700/70';
@@ -441,8 +388,6 @@ export const PlanosTab: React.FC = () => {
         return 'bg-emerald-600 text-white border border-emerald-400 font-bold shadow-sm';
       case 'obs':
         return 'bg-amber-600 text-white border border-amber-400 font-bold shadow-sm';
-      case 'unissued':
-        return 'bg-rose-700 text-white border border-rose-400 font-bold shadow-sm';
       case 'pending':
         return 'bg-slate-600 text-white border border-slate-400 font-bold shadow-sm';
       default:
@@ -460,15 +405,12 @@ export const PlanosTab: React.FC = () => {
       revision: item.revision,
       proyecto: item.frente,
       estado: item.calificacionRaw,
-      emitido: true,
       fecha: item.fecha,
       ordenServicioCodigo: codTarget || item.ordenServicioCodigo,
       observacionesAprobacion: item.observacionTexto || undefined,
     };
     const evalEquiv: EvaluacionAprobacionPlano = {
       estado: item.estado,
-      esEmitido: true,
-      esPendienteEmision: false,
       esAprobadoDirecto: item.estado === 'aprobado',
       esAprobadoConObs: item.estado === 'aprobado_con_observaciones',
       esAprobadoOCondicional:
@@ -479,10 +421,12 @@ export const PlanosTab: React.FC = () => {
       ordenServicioCodigo: codTarget,
       observacionTexto: item.observacionTexto,
     };
-    setOsModalState({
-      plano: planoEquiv,
-      evalInfo: evalEquiv,
-      r2FallbackUrl: getR2FallbackUrl(planoEquiv),
+    startTransition(() => {
+      setOsModalState({
+        plano: planoEquiv,
+        evalInfo: evalEquiv,
+        r2FallbackUrl: getR2FallbackUrl(planoEquiv),
+      });
     });
   };
 
@@ -493,8 +437,8 @@ export const PlanosTab: React.FC = () => {
         <div className="inline-flex flex-wrap items-center gap-1.5 bg-slate-950/90 p-1 rounded-xl border border-slate-800">
           <button
             type="button"
-            onClick={() => setSelectedPlanosSubVista('planos')}
-            className={`px-3 py-2 rounded-lg text-xs font-bold inline-flex items-center gap-2 cursor-pointer transition-colors whitespace-nowrap shrink-0 ${
+            onClick={() => startTransition(() => setSelectedPlanosSubVista('planos'))}
+            className={`px-3 py-2 rounded-lg text-xs font-bold inline-flex items-center gap-2 active:scale-95 transition-transform cursor-pointer transition-colors whitespace-nowrap shrink-0 ${
               selectedPlanosSubVista === 'planos'
                 ? 'bg-sky-600 text-white shadow-sm'
                 : 'text-slate-300 hover:bg-slate-800/80 hover:text-white'
@@ -509,8 +453,8 @@ export const PlanosTab: React.FC = () => {
 
           <button
             type="button"
-            onClick={() => setSelectedPlanosSubVista('equipamiento')}
-            className={`px-3 py-2 rounded-lg text-xs font-bold inline-flex items-center gap-2 cursor-pointer transition-colors whitespace-nowrap shrink-0 ${
+            onClick={() => startTransition(() => setSelectedPlanosSubVista('equipamiento'))}
+            className={`px-3 py-2 rounded-lg text-xs font-bold inline-flex items-center gap-2 active:scale-95 transition-transform cursor-pointer transition-colors whitespace-nowrap shrink-0 ${
               selectedPlanosSubVista === 'equipamiento'
                 ? 'bg-emerald-600 text-white shadow-sm'
                 : 'text-slate-300 hover:bg-slate-800/80 hover:text-white'
@@ -558,15 +502,19 @@ export const PlanosTab: React.FC = () => {
           <div className="flex items-center gap-2 shrink-0">
             <button
               type="button"
-              onClick={() => setMostrarHistorial(v => !v)}
-              className={`px-2.5 py-1.5 rounded-lg border text-[11px] font-semibold flex items-center gap-1.5 cursor-pointer transition-colors whitespace-nowrap shrink-0 ${
+              onClick={() => startTransition(() => setMostrarHistorial(v => !v))}
+              className={`px-2.5 py-1.5 rounded-lg border text-[11px] font-semibold flex items-center gap-1.5 active:scale-95 transition-transform cursor-pointer transition-colors whitespace-nowrap shrink-0 ${
                 mostrarHistorial
                   ? 'bg-sky-600/25 border-sky-400/60 text-sky-200'
                   : 'bg-slate-800/80 hover:bg-slate-700 border-slate-700 text-slate-300'
               }`}
             >
               <History className="w-3.5 h-3.5 text-sky-400" />
-              <span>Revisiones y Tiempos ({historialRevisiones.familias.length})</span>
+              <span>
+                {mostrarHistorial
+                  ? `Revisiones y Tiempos (${historialRevisiones.familias.length})`
+                  : 'Revisiones y Tiempos'}
+              </span>
               {mostrarHistorial ? (
                 <ChevronUp className="w-3 h-3" />
               ) : (
@@ -612,8 +560,8 @@ export const PlanosTab: React.FC = () => {
               <button
                 key={f.id}
                 type="button"
-                onClick={() => setSelectedEstadoPlanoFilter(f.id)}
-                className={`px-2.5 py-1.5 rounded-lg text-xs font-medium whitespace-nowrap shrink-0 transition-colors cursor-pointer inline-flex items-center gap-1.5 ${getFiltroEstadoClasses(
+                onClick={() => startTransition(() => setSelectedEstadoPlanoFilter(f.id))}
+                className={`px-2.5 py-1.5 rounded-lg text-xs font-medium whitespace-nowrap shrink-0 active:scale-95 transition-transform transition-colors cursor-pointer inline-flex items-center gap-1.5 ${getFiltroEstadoClasses(
                   active,
                   f.tone
                 )}`}
@@ -636,8 +584,8 @@ export const PlanosTab: React.FC = () => {
               <button
                 key={frente}
                 type="button"
-                onClick={() => setSelectedFrenteFilter(frente)}
-                className={`px-3 py-1.5 rounded-lg text-xs font-medium whitespace-nowrap shrink-0 transition-all cursor-pointer ${
+                onClick={() => startTransition(() => setSelectedFrenteFilter(frente))}
+                className={`px-3 py-1.5 rounded-lg text-xs font-medium whitespace-nowrap shrink-0 active:scale-95 transition-transform cursor-pointer ${
                   isSelected
                     ? 'bg-sky-600 text-white font-bold shadow-sm'
                     : 'bg-slate-800/80 hover:bg-slate-700 text-slate-300'
@@ -649,15 +597,9 @@ export const PlanosTab: React.FC = () => {
           })}
         </div>
 
-        {/* Barra de resumen rápido y sincronización de Elencos / Órdenes de Servicio */}
+        {/* Barra de resumen rápido y sincronización de Órdenes de Servicio */}
         <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-slate-800/80 text-[11px] text-slate-400">
           <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
-            <span className="inline-flex items-center gap-1 text-sky-300 font-semibold tabular-nums">
-              {resumenTieneElenco
-                ? `Emisión: ${resumenEmitidosCount}/${resumenPlanificadosCount} (${resumenPctEmision}%)`
-                : `Emitidos detectados: ${resumenEmitidosCount} (sincronizar Elenco Drive para total contractual)`}
-            </span>
-            <span className="text-slate-600">·</span>
             <span className="inline-flex items-center gap-1 text-emerald-300 font-medium tabular-nums">
               <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400" />
               {conteosEstado.aprobado} Aprobados (APC)
@@ -668,37 +610,19 @@ export const PlanosTab: React.FC = () => {
               {conteosEstado.aprobadoConObs} Aprobados c/ Observaciones
             </span>
             <span className="text-slate-600">·</span>
-            <span className="inline-flex items-center gap-1 text-rose-300 font-medium tabular-nums">
-              <Clock className="w-3.5 h-3.5 text-rose-400" />
-              {!searchQuery.trim() && resumenTieneElenco
-                ? `${resumenPendientesElencoCount} Pendientes de Emisión`
-                : `${conteosEstado.pendienteEmision} Pendientes de Emisión`}
-            </span>
-            <span className="text-slate-600">·</span>
             <span className="inline-flex items-center gap-1 text-sky-300 font-medium tabular-nums">
               <FileCheck2 className="w-3.5 h-3.5 text-sky-400" />
               {conteosEstado.conOrdenServicio} con Orden de Servicio vinculada
             </span>
           </div>
 
-          <div className="flex flex-wrap items-center gap-2">
+          <div className="flex items-center gap-2">
             {syncNotasAviso && <span className="text-[10px] text-sky-300">{syncNotasAviso}</span>}
-            {syncElencosError && <span className="text-[10px] text-rose-400">{syncElencosError}</span>}
-            <button
-              type="button"
-              onClick={handleSincronizarElencos}
-              disabled={sincronizandoElencos}
-              className="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-sky-900/50 border border-slate-700 text-sky-300 text-[11px] font-semibold inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-60 whitespace-nowrap"
-              title="Forzar lectura limpia desde Google Drive para discriminar planos emitidos vs pendientes"
-            >
-              <RefreshCw className={`w-3 h-3 ${sincronizandoElencos ? 'animate-spin' : ''}`} />
-              <span>{sincronizandoElencos ? 'Leyendo Elencos...' : 'Actualizar Elencos Drive'}</span>
-            </button>
             <button
               type="button"
               onClick={handleSincronizarNotasDrive}
               disabled={sincronizandoNotas}
-              className="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-sky-300 text-[11px] font-semibold inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-60 whitespace-nowrap"
+              className="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-sky-300 text-[11px] font-semibold inline-flex items-center gap-1.5 active:scale-95 transition-transform cursor-pointer disabled:opacity-60 whitespace-nowrap"
               title="Leer Órdenes de Servicio del Libro de Comunicaciones en Google Drive para vincular aprobaciones y observaciones"
             >
               <RefreshCw className={`w-3 h-3 ${sincronizandoNotas ? 'animate-spin' : ''}`} />
@@ -862,14 +786,7 @@ export const PlanosTab: React.FC = () => {
                         </span>
                       )}
 
-                      {evalInfo.estado === 'en_revision' && evalInfo.esPendienteEmision && (
-                        <span className="inline-flex items-center gap-1 text-[10px] font-semibold px-2 py-0.5 rounded-md bg-rose-950/70 text-rose-200 border border-rose-700/50 shrink-0">
-                          <Clock className="w-3 h-3 text-rose-300" />
-                          <span>Pendiente de Emisión</span>
-                        </span>
-                      )}
-
-                      {evalInfo.estado === 'en_revision' && !evalInfo.esPendienteEmision && (
+                      {evalInfo.estado === 'en_revision' && (
                         <span className="inline-flex items-center gap-1 text-[10px] font-semibold px-2 py-0.5 rounded-md bg-slate-800 text-slate-300 border border-slate-700 shrink-0">
                           <Clock className="w-3 h-3 text-slate-400" />
                           <span>{item.estado || 'En Revisión'}</span>
@@ -879,8 +796,12 @@ export const PlanosTab: React.FC = () => {
                       {notasVinculadas.length > 0 && (
                         <button
                           type="button"
-                          onClick={() => setExpandedNotaCodigo(notasExpandidas ? null : codKey)}
-                          className="text-[10px] font-semibold px-2 py-0.5 rounded-md bg-violet-950/70 hover:bg-violet-900/70 text-violet-200 border border-violet-500/40 inline-flex items-center gap-1 cursor-pointer shrink-0"
+                          onClick={() =>
+                            startTransition(() =>
+                              setExpandedNotaCodigo(notasExpandidas ? null : codKey)
+                            )
+                          }
+                          className="text-[10px] font-semibold px-2 py-0.5 rounded-md bg-violet-950/70 hover:bg-violet-900/70 text-violet-200 border border-violet-500/40 inline-flex items-center gap-1 active:scale-95 transition-transform cursor-pointer shrink-0"
                         >
                           <MessageSquareText className="w-3 h-3 text-violet-300" />
                           <span>{notasVinculadas.length} nota(s) Libro</span>
@@ -974,9 +895,11 @@ export const PlanosTab: React.FC = () => {
                       <button
                         type="button"
                         onClick={() =>
-                          setOsModalState({ plano: item, evalInfo, r2FallbackUrl: urlR2Fallback })
+                          startTransition(() =>
+                            setOsModalState({ plano: item, evalInfo, r2FallbackUrl: urlR2Fallback })
+                          )
                         }
-                        className="px-2.5 py-1.5 rounded-lg bg-sky-600 hover:bg-sky-500 text-white text-[11px] font-bold inline-flex items-center gap-1.5 cursor-pointer shrink-0 self-start sm:self-auto whitespace-nowrap"
+                        className="px-2.5 py-1.5 rounded-lg bg-sky-600 hover:bg-sky-500 text-white text-[11px] font-bold inline-flex items-center gap-1.5 active:scale-95 transition-transform cursor-pointer shrink-0 self-start sm:self-auto whitespace-nowrap"
                       >
                         <FileCheck2 className="w-3.5 h-3.5" />
                         <span>Ver Nota ({osCodigo || osPrincipal?.codigo})</span>
@@ -1025,17 +948,19 @@ export const PlanosTab: React.FC = () => {
                           <button
                             type="button"
                             onClick={() =>
-                              setOsModalState({
-                                plano: item,
-                                evalInfo: {
-                                  ...evalInfo,
-                                  ordenServicioAprobacion: n,
-                                  ordenServicioCodigo: obtenerCodigoDisplayOS(n),
-                                },
-                                r2FallbackUrl: urlR2Fallback,
-                              })
+                              startTransition(() =>
+                                setOsModalState({
+                                  plano: item,
+                                  evalInfo: {
+                                    ...evalInfo,
+                                    ordenServicioAprobacion: n,
+                                    ordenServicioCodigo: obtenerCodigoDisplayOS(n),
+                                  },
+                                  r2FallbackUrl: urlR2Fallback,
+                                })
+                              )
                             }
-                            className="text-sky-300 hover:underline font-semibold cursor-pointer"
+                            className="text-sky-300 hover:underline font-semibold active:scale-95 transition-transform cursor-pointer"
                           >
                             Ver nota ↗
                           </button>
@@ -1061,31 +986,29 @@ export const PlanosTab: React.FC = () => {
                       <button
                         type="button"
                         onClick={() =>
-                          setPlanoModalState({
-                            plano: item,
-                            evalInfo,
-                            r2FallbackUrl: urlR2Fallback,
-                          })
+                          startTransition(() =>
+                            setPlanoModalState({
+                              plano: item,
+                              evalInfo,
+                              r2FallbackUrl: urlR2Fallback,
+                            })
+                          )
                         }
-                        className={`px-2.5 py-1 rounded-lg text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer transition-colors whitespace-nowrap ${
+                        className={`px-2.5 py-1 rounded-lg text-xs font-bold inline-flex items-center gap-1.5 active:scale-95 transition-transform cursor-pointer transition-colors whitespace-nowrap ${
                           evalInfo.esAprobadoOCondicional
                             ? 'bg-emerald-600 hover:bg-emerald-500 text-white'
                             : 'bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700'
                         }`}
                       >
                         <Eye className="w-3.5 h-3.5" />
-                        <span>
-                          {evalInfo.esAprobadoOCondicional
-                            ? `Ver Plano (${item.codigo})`
-                            : `Ver Plano (${item.codigo})`}
-                        </span>
+                        <span>Ver Plano ({item.codigo})</span>
                       </button>
 
                       <a
                         href={urlDescargaR2}
                         target="_blank"
                         rel="noopener noreferrer"
-                        className="px-2.5 py-1 rounded-lg bg-sky-950/80 hover:bg-sky-900 text-sky-300 text-xs font-bold border border-sky-800/60 flex items-center gap-1.5 transition-colors whitespace-nowrap"
+                        className="px-2.5 py-1 rounded-lg bg-sky-950/80 hover:bg-sky-900 text-sky-300 text-xs font-bold border border-sky-800/60 flex items-center gap-1.5 active:scale-95 transition-transform transition-colors whitespace-nowrap"
                         title="Descargar copia de seguridad en Cloudflare R2"
                       >
                         <Cloud className="w-3 h-3 text-sky-400" />
@@ -1097,7 +1020,7 @@ export const PlanosTab: React.FC = () => {
                           href={item.urlDrive}
                           target="_blank"
                           rel="noopener noreferrer"
-                          className="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs font-medium border border-slate-700 flex items-center gap-1 transition-colors whitespace-nowrap"
+                          className="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs font-medium border border-slate-700 flex items-center gap-1 active:scale-95 transition-transform transition-colors whitespace-nowrap"
                         >
                           <ExternalLink className="w-3 h-3" />
                           <span>Drive</span>
@@ -1110,13 +1033,13 @@ export const PlanosTab: React.FC = () => {
             })}
 
             {restantes > 0 && (
-              <div className="pt-2 flex flex-col items-center gap-1.5">
+              <div ref={loadMoreSentinelRef} className="pt-2 flex flex-col items-center gap-1.5">
                 <button
                   type="button"
-                  onClick={() => setVisibleCount(v => v + PAGE_SIZE)}
-                  className="px-4 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-sky-300 text-xs font-bold border border-slate-700 cursor-pointer transition-colors"
+                  onClick={() => startTransition(() => setVisibleCount(v => v + PAGE_SIZE))}
+                  className="px-4 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-sky-300 text-xs font-bold border border-slate-700 active:scale-95 transition-transform cursor-pointer transition-colors"
                 >
-                  Mostrar {Math.min(PAGE_SIZE, restantes)} más ({restantes} restantes)
+                  Cargar más ({Math.min(PAGE_SIZE, restantes)} más · {restantes} restantes)
                 </button>
               </div>
             )}
@@ -1136,11 +1059,13 @@ export const PlanosTab: React.FC = () => {
           observacionTexto={planoModalState.evalInfo.observacionTexto}
           archivoPlanoNombre={planoModalState.evalInfo.archivoPlanoDrive?.nombreArchivo || null}
           r2FallbackUrl={planoModalState.r2FallbackUrl}
-          onClose={() => setPlanoModalState(null)}
+          onClose={() => startTransition(() => setPlanoModalState(null))}
           onAbrirOrdenServicio={() => {
             const snap = planoModalState;
-            setPlanoModalState(null);
-            setOsModalState(snap);
+            startTransition(() => {
+              setPlanoModalState(null);
+              setOsModalState(snap);
+            });
           }}
         />
       )}
@@ -1153,11 +1078,13 @@ export const PlanosTab: React.FC = () => {
           plano={osModalState.plano}
           estadoAprobacion={osModalState.evalInfo.estado}
           observacionTexto={osModalState.evalInfo.observacionTexto}
-          onClose={() => setOsModalState(null)}
+          onClose={() => startTransition(() => setOsModalState(null))}
           onAbrirPlano={() => {
             const snap = osModalState;
-            setOsModalState(null);
-            setPlanoModalState(snap);
+            startTransition(() => {
+              setOsModalState(null);
+              setPlanoModalState(snap);
+            });
           }}
         />
       )}

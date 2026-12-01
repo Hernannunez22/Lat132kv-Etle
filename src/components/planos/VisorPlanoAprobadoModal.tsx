@@ -204,9 +204,7 @@ export const VisorPlanoAprobadoModal: React.FC<VisorPlanoAprobadoModalProps> = (
               {estado === 'en_revision' && (
                 <span className="inline-flex items-center gap-1 text-[11px] font-bold px-2 py-0.5 rounded-md bg-slate-800 text-slate-300 border border-slate-700">
                   <Clock className="w-3.5 h-3.5" />
-                  {plano.emitido === false || /pendiente.*emisi|sin emitir|en elaboraci/i.test(plano.estado || '')
-                    ? 'Pendiente de Emisión'
-                    : 'En Revisión'}
+                  En Revisión
                 </span>
               )}
             </div>

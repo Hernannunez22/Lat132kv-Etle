@@ -45,12 +45,22 @@
   display: none;
 }
 
+button,
+[role="button"],
+a {
+  touch-action: manipulation;
+}
+
 /* Tarjetas Bento Grid */
 .bento-card {
   background: #111827;
   border: 1px solid rgba(255, 255, 255, 0.07);
   border-radius: 16px;
-  transition: all 0.2s cubic-bezier(0.4, 0, 0.2, 1);
+  touch-action: manipulation;
+  transition:
+    border-color 0.2s cubic-bezier(0.4, 0, 0.2, 1),
+    box-shadow 0.2s cubic-bezier(0.4, 0, 0.2, 1),
+    transform 0.15s cubic-bezier(0.4, 0, 0.2, 1);
 }
 
 .bento-card:hover {

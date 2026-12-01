@@ -77,17 +77,12 @@ import {
   verificarConexionDrive,
   buscarArchivosPlanoEnDrive,
   descargarArchivoDriveParaPreview,
-  listarNovedadesDrivePorPeriodo,
 } from './server/driveDocumentos';
 import { analizarYExpandirConsulta } from './server/semanticSearch';
 import {
   DEFAULT_ELENCOS_FOLDER_ID,
   sincronizarElencosDesdeGoogleDrive,
 } from './server/driveElencos';
-import {
-  generarConsolidadoDocumentalPeriodo,
-  type PeriodicidadInforme,
-} from './server/informesConsolidado';
 import {
   OPENROUTER_FREE_MODEL,
   clasificarErrorGemini,
@@ -1232,35 +1227,13 @@ app.post('/api/elencos/sincronizar-drive', async (req, res) => {
       typeof req.body?.folderId === 'string' && req.body.folderId.trim()
         ? req.body.folderId.trim()
         : DEFAULT_ELENCOS_FOLDER_ID;
-    const rootFolderId =
-      typeof req.body?.rootFolderId === 'string' && req.body.rootFolderId.trim()
-        ? req.body.rootFolderId.trim()
-        : DEFAULT_DRIVE_ROOT_FOLDER_ID;
 
     const resultado = await sincronizarElencosDesdeGoogleDrive({
       accessToken,
       folderId,
-      rootFolderId,
-      forzarRelectura: Boolean(req.body?.forzarRelectura ?? true),
+      rootFolderId: DEFAULT_DRIVE_ROOT_FOLDER_ID,
       ai: obtenerClienteGeminiActivo(),
-      notasLibro: obraState.storeNotasLibro,
-      driveDocs: obraState.storeDriveDocumentos,
     });
-
-    if (
-      !resultado ||
-      !Number.isFinite(Number(resultado.totalPlanificados)) ||
-      Number(resultado.totalPlanificados) <= 0 ||
-      resultado.esLecturaCompleta === false ||
-      resultado.tieneElencoMaestro === false
-    ) {
-      res.status(422).json({
-        exito: false,
-        error:
-          'La lectura de Elencos desde Google Drive resultó incompleta o sin planilla maestra válida. Se conservó el último estado anterior.',
-      });
-      return;
-    }
 
     obraState.storeElencos = resultado;
     res.json({
@@ -1760,7 +1733,7 @@ app.post('/api/minutas/sincronizar-drive', async (req, res) => {
       return;
     }
 
-    const { folderId, buscarEnTodoDrive = false } = req.body || {};
+    const { folderId, buscarEnTodoDrive = true } = req.body || {};
     const clienteAi = obtenerClienteGeminiActivo();
 
     const syncRes = await sincronizarMinutasDesdeGoogleDrive({
@@ -2115,7 +2088,7 @@ app.post('/api/informes/generar', async (req, res) => {
     const {
       solicitud = 'Informe Ejecutivo Semanal de Estado General',
       planos = [],
-      totalPlanificados: rawTotalPlanificados,
+      totalPlanificados = obraState.storeElencos.totalPlanificados || 543,
       hitos = [],
       interferencias = [],
       notasCampo = '',
@@ -2123,12 +2096,6 @@ app.post('/api/informes/generar', async (req, res) => {
       audiosCount = 0,
       fotosDetalle = [],
     } = req.body || {};
-    const totalPlanificados =
-      Number.isFinite(Number(rawTotalPlanificados)) && Number(rawTotalPlanificados) > 0
-        ? Math.round(Number(rawTotalPlanificados))
-        : Array.isArray(planos)
-          ? planos.length
-          : 0;
 
     const planosList = Array.isArray(planos) ? planos : [];
     const hitosList = Array.isArray(hitos) ? hitos : [];
@@ -2136,46 +2103,27 @@ app.post('/api/informes/generar', async (req, res) => {
       Array.isArray(interferencias) && interferencias.length > 0 ? interferencias : obraState.storeInterferencias;
     const fotosList = Array.isArray(fotosDetalle) ? fotosDetalle.slice(0, 20) : [];
 
-    const esPlanoEmitidoValido = (p: any): boolean => {
-      if (!p) return false;
-      if (p.emitido === false) return false;
-      const estNorm = String(p.estado || '')
-        .toLowerCase()
-        .normalize('NFD')
-        .replace(/[\u0300-\u036f]/g, '')
-        .trim();
-      if (
-        /pendiente\s+de\s+emisi|sin\s+emitir|no\s+emitido|a\s+emitir|por\s+emitir|en\s+elaboracion|sin\s+presentar|anulado|cancelado/.test(
-          estNorm
-        )
-      ) {
-        return false;
-      }
-      return true;
+    const esEquipamientoRow = (p: any) => {
+      const cod = String(p?.codigo || '').toUpperCase();
+      const desc = String(p?.descripcion || '').toUpperCase();
+      return (
+        /\b(SECC|DESC|INT|TRAFO|TC|TV|RELE|EQUIP)[-_]/i.test(cod) ||
+        /\b(SECCIONADOR|DESCARGADOR|INTERRUPTOR|TRANSFORMADOR)\b/i.test(desc)
+      );
     };
-
-    const planosEmitidosList = planosList.filter(esPlanoEmitidoValido);
-    const totalEmitidosRaw = planosEmitidosList.length;
-    const totalPlanificadosFinal =
-      totalPlanificados > 0 ? Math.max(totalPlanificados, totalEmitidosRaw) : planosList.length;
-    const totalEmitidos =
-      totalPlanificadosFinal > 0 ? Math.min(totalPlanificadosFinal, totalEmitidosRaw) : totalEmitidosRaw;
-    const totalPendientes = Math.max(0, totalPlanificadosFinal - totalEmitidos);
-    const totalApc = Math.min(
-      totalEmitidos,
-      planosEmitidosList.filter((p: any) => Boolean(p?.selloApc)).length
+    const planosEmitidos = planosList.filter(
+      (p: any) =>
+        !esEquipamientoRow(p) &&
+        (p?.conciliadoDrive === true ||
+          Boolean(p?.urlDrive && String(p.urlDrive).trim()) ||
+          Boolean(p?.urlR2 && String(p.urlR2).trim()))
     );
-    const pctEmitidos =
-      totalPlanificadosFinal > 0
-        ? Math.min(100, (totalEmitidos / totalPlanificadosFinal) * 100).toFixed(1)
-        : '0.0';
-    const pctApc =
-      totalPlanificadosFinal > 0
-        ? Math.min(100, (totalApc / totalPlanificadosFinal) * 100).toFixed(1)
-        : '0.0';
-
+    const totalEmitidos = planosEmitidos.length;
+    const totalApc = planosEmitidos.filter(
+      (p: any) => Boolean(p?.selloApc) && !/observ/i.test(String(p?.estado || ''))
+    ).length;
     const fechasCandidatas: string[] = [];
-    for (const p of planosEmitidosList) {
+    for (const p of planosList) {
       const f = String(p?.fechaDocumento || p?.fechaSubida || p?.fecha || '').slice(0, 10);
       if (/^\d{4}-\d{2}-\d{2}$/.test(f)) fechasCandidatas.push(f);
     }
@@ -2233,10 +2181,9 @@ app.post('/api/informes/generar', async (req, res) => {
           `Tipo de informe solicitado: "${solicitud}"\n` +
           `Fecha de emisión: ${fechaHoy} | Registro documental más antiguo detectado: ${fechaInicioObra}\n\n` +
           `=== MÉTRICAS REALES DEL PROYECTO ===\n` +
-          `- Planos planificados totales: ${totalPlanificadosFinal}\n` +
-          `- Planos emitidos válidos: ${totalEmitidos} (${pctEmitidos}%)\n` +
-          `- Planos pendientes de emisión: ${totalPendientes}\n` +
-          `- Planos con Sello APC (Apto Para Construcción): ${totalApc} (${pctApc}%)\n` +
+          `- Planos planificados totales: ${totalPlanificados}\n` +
+          `- Planos emitidos en catálogo: ${totalEmitidos} (${totalPlanificados > 0 ? ((totalEmitidos / totalPlanificados) * 100).toFixed(1) : '0.0'}%)\n` +
+          `- Planos con Sello APC (Apto Para Construcción): ${totalApc} (${totalPlanificados > 0 ? ((totalApc / totalPlanificados) * 100).toFixed(1) : '0.0'}%)\n` +
           `- Pliegos contractuales reales indexados: ${obraState.pliegosIndexados.map(p => `${p.nombre} (${p.paginas} págs)`).join(', ') || 'Ninguno'}\n` +
           `- Hitos contractuales activos (${hitosList.length}):\n${resumenHitos || 'Sin hitos cargados'}\n\n` +
           `- Interferencias y Cruces reales de Drive (${interfList.length}):\n${resumenInterf || 'Sin interferencias sincronizadas'}\n\n` +
@@ -2278,10 +2225,9 @@ app.post('/api/informes/generar', async (req, res) => {
       `**Fecha de emisión:** ${fechaHoy} | **Primer registro documental:** ${fechaInicioObra}\n\n` +
       `## 1. Resumen Ejecutivo de Ingeniería\n\n` +
       `| Indicador | Valor Real | Porcentaje |\n|---|---|---|\n` +
-      `| Planos Planificados | ${totalPlanificadosFinal} | 100% |\n` +
-      `| Planos Emitidos Válidos | ${totalEmitidos} | ${pctEmitidos}% |\n` +
-      `| Planos Pendientes de Emisión | ${totalPendientes} | ${totalPlanificadosFinal > 0 ? Math.min(100, (totalPendientes / totalPlanificadosFinal) * 100).toFixed(1) : '0.0'}% |\n` +
-      `| Planos con Sello APC | ${totalApc} | ${pctApc}% |\n` +
+      `| Planos Planificados | ${totalPlanificados} | 100% |\n` +
+      `| Planos Emitidos en Catálogo | ${totalEmitidos} | ${totalPlanificados > 0 ? ((totalEmitidos / totalPlanificados) * 100).toFixed(1) : '0.0'}% |\n` +
+      `| Planos con Sello APC | ${totalApc} | ${totalPlanificados > 0 ? ((totalApc / totalPlanificados) * 100).toFixed(1) : '0.0'}% |\n` +
       `| Cruces / Interferencias Activas | ${interfList.length} | - |\n` +
       `| Notas de Libro Indexadas | ${obraState.storeNotasLibro.length} (${notasSinResp.length} pendientes/discrepancias) | - |\n` +
       `| Compromisos de Minuta Incumplidos | ${incumplidos.length} de ${obraState.storeMinutas.compromisos.length} | - |\n\n` +
@@ -2301,206 +2247,6 @@ app.post('/api/informes/generar', async (req, res) => {
     });
   } catch (err: any) {
     res.status(500).json({ exito: false, error: err?.message || 'Error generando informe.' });
-  }
-});
-
-app.post('/api/informes/consolidado-drive', async (req, res) => {
-  try {
-    const authHeader = String(req.headers.authorization || '');
-    const accessToken = authHeader.replace(/^Bearer\s+/i, '').trim();
-
-    const body = req.body || {};
-    const periodicidad: PeriodicidadInforme =
-      body.periodicidad === 'semanal' ? 'semanal' : 'mensual';
-
-    const hoyIso = new Date().toISOString().slice(0, 10);
-    const fechaInicio =
-      typeof body.fechaInicio === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(body.fechaInicio.trim())
-        ? body.fechaInicio.trim()
-        : periodicidad === 'mensual'
-          ? `${hoyIso.slice(0, 7)}-01`
-          : new Date(Date.now() - 6 * 24 * 60 * 60 * 1000).toISOString().slice(0, 10);
-    const fechaFin =
-      typeof body.fechaFin === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(body.fechaFin.trim())
-        ? body.fechaFin.trim()
-        : hoyIso;
-
-    const rootFolderId =
-      typeof body.driveFolderId === 'string' && body.driveFolderId.trim()
-        ? body.driveFolderId.trim()
-        : DEFAULT_DRIVE_ROOT_FOLDER_ID;
-    const elencosFolderId =
-      typeof body.elencosFolderId === 'string' && body.elencosFolderId.trim()
-        ? body.elencosFolderId.trim()
-        : DEFAULT_ELENCOS_FOLDER_ID;
-
-    let novedadesDrive: Awaited<ReturnType<typeof listarNovedadesDrivePorPeriodo>>['novedades'] = [];
-    let driveConectado = false;
-    let driveCarpetasExploradas = 0;
-    let driveArchivosRevisados = 0;
-    let driveAdvertencia: string | undefined;
-
-    if (accessToken) {
-      try {
-        const resDrive = await listarNovedadesDrivePorPeriodo({
-          accessToken,
-          rootFolderId,
-          elencosFolderId,
-          fechaInicio,
-          fechaFin,
-        });
-        driveConectado = resDrive.conectadoDrive;
-        driveCarpetasExploradas = resDrive.carpetasExploradas;
-        driveArchivosRevisados = resDrive.archivosRevisados;
-        novedadesDrive = resDrive.novedades;
-        driveAdvertencia = resDrive.advertencia;
-      } catch (err: any) {
-        const st = Number(err?.status || 0);
-        driveAdvertencia =
-          st === 401 || st === 403
-            ? 'El token de Google Drive expiró o no tiene permiso de lectura; se consolidaron los datos cacheados y sincronizados en la aplicación.'
-            : `No se pudo consultar Google Drive en vivo (${err?.message || 'timeout'}); se usaron los registros ya sincronizados.`;
-      }
-    } else {
-      driveAdvertencia =
-        'Sin sesión activa de Google Drive en esta petición; se consolidaron exclusivamente los registros sincronizados en servidor y cliente.';
-    }
-
-    const planosInput =
-      Array.isArray(body.planos) && body.planos.length > 0
-        ? body.planos
-        : Array.isArray(obraState.storeElencos?.detallesPlanos)
-          ? obraState.storeElencos.detallesPlanos
-          : [];
-
-    const minutasMerged = [
-      ...(Array.isArray(body.minutas) ? body.minutas : []),
-      ...obraState.storeMinutas.minutas,
-    ];
-    const compromisosMerged =
-      Array.isArray(body.compromisosMinutas) && body.compromisosMinutas.length > 0
-        ? body.compromisosMinutas
-        : obraState.storeMinutas.compromisos;
-    const notasPedidoMerged =
-      Array.isArray(body.notasPedido) && body.notasPedido.length > 0
-        ? body.notasPedido
-        : obraState.storeMinutas.notasPedido;
-    const notasLibroMerged = [
-      ...(Array.isArray(body.notasLibro) ? body.notasLibro : []),
-      ...obraState.storeNotasLibro,
-    ];
-    const driveDocsMerged = [
-      ...(Array.isArray(body.driveDocs) ? body.driveDocs : []),
-      ...obraState.storeDriveDocumentos,
-    ];
-    const interferenciasMerged =
-      Array.isArray(body.interferencias) && body.interferencias.length > 0
-        ? body.interferencias
-        : obraState.storeInterferencias;
-
-    const consolidado = generarConsolidadoDocumentalPeriodo({
-      periodicidad,
-      fechaInicio,
-      fechaFin,
-      periodoLabel: typeof body.periodoLabel === 'string' ? body.periodoLabel : undefined,
-      solicitud: typeof body.solicitud === 'string' ? body.solicitud : undefined,
-      planos: planosInput,
-      totalPlanificados:
-        Number(body.totalPlanificados) > 0
-          ? Number(body.totalPlanificados)
-          : obraState.storeElencos?.totalPlanificados,
-      planificadosPorFrente:
-        body.planificadosPorFrente && typeof body.planificadosPorFrente === 'object'
-          ? body.planificadosPorFrente
-          : obraState.storeElencos?.porFrente,
-      elencosMeta:
-        body.elencosMeta && typeof body.elencosMeta === 'object'
-          ? body.elencosMeta
-          : {
-              totalEmitidosElenco: obraState.storeElencos?.totalEmitidos,
-              emitidosPorFrente: obraState.storeElencos?.emitidosPorFrente,
-              fuente: obraState.storeElencos?.fuente,
-              ultimaSincronizacion: obraState.storeElencos?.ultimaSincronizacion,
-            },
-      hitos: Array.isArray(body.hitos) ? body.hitos : [],
-      interferencias: interferenciasMerged,
-      minutas: minutasMerged,
-      compromisos: compromisosMerged,
-      notasPedido: notasPedidoMerged,
-      notasLibro: notasLibroMerged,
-      driveDocs: driveDocsMerged,
-      novedadesDrive,
-      driveConectado,
-      driveCarpetasExploradas,
-      driveArchivosRevisados,
-      driveAdvertencia,
-      fotosDetalle: Array.isArray(body.fotosDetalle) ? body.fotosDetalle : [],
-      notasCampo: typeof body.notasCampo === 'string' ? body.notasCampo : '',
-      audiosCount: Number(body.audiosCount || 0),
-    });
-
-    let sintesisGerencialIA = '';
-    let fuente = driveConectado ? 'drive-directo-consolidado' : 'datos-vivos-locales';
-
-    const clienteAi = isModelosPagosHabilitados() ? obtenerClienteGeminiActivo() : null;
-    if (clienteAi || (!isModelosPagosHabilitados() && tieneOpenRouterConfigurado())) {
-      try {
-        const promptIA =
-          `Redacta únicamente una breve SÍNTESIS GERENCIAL Y ALERTAS DEL PERÍODO (máximo 5 viñetas claras en español, sin inventar cifras ni códigos fuera de los datos provistos) para encabezar este informe documental.\n\n` +
-          consolidado.contextoParaIA +
-          `\nNo repitas tablas completas; enfócate en el ritmo de emisión, temas tratados en minutas, estado de notas pendientes/OS y movimientos detectados en Google Drive.`;
-
-        const { response: resp, modelUsed } = await generarContenidoConFallback({
-          ai: clienteAi,
-          contents: promptIA,
-          config: {
-            thinkingConfig: { thinkingLevel: ThinkingLevel.MEDIUM },
-            systemInstruction:
-              'Eres un Director Técnico de Ingeniería Eléctrica 132 kV. Sintetiza únicamente hechos y conteos verificados del período.',
-          },
-          timeoutMs: 22000,
-        });
-        if (resp.text?.trim()) {
-          clearUltimoErrorGemini();
-          sintesisGerencialIA = resp.text.trim();
-          fuente = driveConectado ? `Drive + ${modelUsed}` : modelUsed;
-        }
-      } catch (err: any) {
-        console.warn('[InformesConsolidado] Síntesis IA omitida, usando resumen determinístico:', err?.message || err);
-        formatearAvisoErrorGemini(err);
-      }
-    }
-
-    const fmtAr = (iso: string) => {
-      const [y, m, d] = iso.split('-');
-      return d && m && y ? `${d}/${m}/${y}` : iso;
-    };
-
-    const tituloTipo = periodicidad === 'mensual' ? 'Mensual' : 'Semanal';
-    const markdownFinal =
-      `# 📊 Informe Documental ${tituloTipo} — Obra 132 kV\n\n` +
-      `**Período:** ${consolidado.resumenConteos.periodoLabel} (Del ${fmtAr(consolidado.resumenConteos.fechaInicio)} al ${fmtAr(consolidado.resumenConteos.fechaFin)}) | **Fecha de emisión:** ${fmtAr(hoyIso)} | **Fuente:** ${driveConectado ? 'Google Drive en vivo' : 'Caché documental sincronizado'}\n\n` +
-      consolidado.resumenEjecutivoLocal +
-      (sintesisGerencialIA
-        ? `\n\n### Síntesis Gerencial y Alertas del Período\n${sintesisGerencialIA}`
-        : '') +
-      `\n\n---\n\n` +
-      consolidado.markdownCuerpo;
-
-    res.json({
-      exito: true,
-      fuente,
-      markdown: markdownFinal,
-      resumenConteos: consolidado.resumenConteos,
-      driveConectado,
-      driveCarpetasExploradas,
-    });
-  } catch (err: any) {
-    console.error('[InformesConsolidado] Error consolidando período:', err);
-    res.status(500).json({
-      exito: false,
-      error: err?.message || 'Error consolidando el informe documental del período.',
-    });
   }
 });
 

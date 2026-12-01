@@ -3,23 +3,14 @@ import React, {
   useContext,
   useState,
   useMemo,
-  useEffect,
   useCallback,
   useTransition,
   ReactNode,
 } from 'react';
 import { FiltroEstadoPlano, PlanosSubVista, TabType } from '../types';
-import {
-  FirestoreConnectionState,
-  getFirestoreConnectionState,
-  subscribeFirestoreConnectionState,
-  verifyFirestoreServerReachable,
-} from '../firebase';
 
 export interface UIContextType {
   activeTab: TabType;
-  renderedTab: TabType;
-  isTabTransitionPending: boolean;
   setActiveTab: (tab: TabType) => void;
   selectedFrenteFilter: string;
   setSelectedFrenteFilter: (filter: string) => void;
@@ -29,8 +20,6 @@ export interface UIContextType {
   setSelectedPlanosSubVista: (vista: PlanosSubVista) => void;
   connectionStatus: string;
   setConnectionStatus: (status: string) => void;
-  firestoreConnectionState: FirestoreConnectionState;
-  reintentarConexionFirestore: () => Promise<boolean>;
   isSyncing: boolean;
   setIsSyncing: (syncing: boolean) => void;
   isSettingsOpen: boolean;
@@ -39,46 +28,22 @@ export interface UIContextType {
   setIsHitosModalOpen: (open: boolean) => void;
   isPliegosModalOpen: boolean;
   setIsPliegosModalOpen: (open: boolean) => void;
+  isUiPending: boolean;
   invitedEmailHint: string;
 }
 
 const UIContext = createContext<UIContextType | undefined>(undefined);
 
 export const UIProvider: React.FC<{ children: ReactNode }> = ({ children }) => {
-  const [activeTab, setActiveTabState] = useState<TabType>('dashboard');
-  const [renderedTab, setRenderedTab] = useState<TabType>('dashboard');
-  const [isTabTransitionPending, startTabTransition] = useTransition();
-  const [selectedFrenteFilter, setSelectedFrenteFilter] = useState<string>('TODOS');
-  const [selectedEstadoPlanoFilter, setSelectedEstadoPlanoFilter] =
+  const [isUiPending, startTransition] = useTransition();
+  const [activeTab, setActiveTabRaw] = useState<TabType>('dashboard');
+  const [selectedFrenteFilter, setSelectedFrenteFilterRaw] = useState<string>('TODOS');
+  const [selectedEstadoPlanoFilter, setSelectedEstadoPlanoFilterRaw] =
     useState<FiltroEstadoPlano>('todos');
-  const [selectedPlanosSubVista, setSelectedPlanosSubVista] =
+  const [selectedPlanosSubVista, setSelectedPlanosSubVistaRaw] =
     useState<PlanosSubVista>('planos');
   const [connectionStatus, setConnectionStatus] = useState<string>('Conectado');
-  const [firestoreConnectionState, setFirestoreConnectionState] =
-    useState<FirestoreConnectionState>(() => getFirestoreConnectionState());
   const [isSyncing, setIsSyncing] = useState<boolean>(false);
-
-  const setActiveTab = useCallback((tab: TabType) => {
-    setActiveTabState(prev => (prev === tab ? prev : tab));
-    startTabTransition(() => {
-      setRenderedTab(prev => (prev === tab ? prev : tab));
-    });
-  }, []);
-
-  useEffect(() => {
-    return subscribeFirestoreConnectionState(state => {
-      setFirestoreConnectionState(state);
-      if (state.status === 'offline') {
-        setConnectionStatus('Sin conexión Firestore (Lectura protegida)');
-      } else if (state.status === 'cache') {
-        setConnectionStatus('Modo Caché Offline (Escritura bloqueada)');
-      }
-    });
-  }, []);
-
-  const reintentarConexionFirestore = useCallback(async () => {
-    return verifyFirestoreServerReachable();
-  }, []);
 
   const [invitedEmailHint] = useState<string>(() => {
     try {
@@ -90,7 +55,7 @@ export const UIProvider: React.FC<{ children: ReactNode }> = ({ children }) => {
     }
   });
 
-  const [isSettingsOpen, setIsSettingsOpen] = useState<boolean>(() => {
+  const [isSettingsOpen, setIsSettingsOpenRaw] = useState<boolean>(() => {
     try {
       const sp = new URLSearchParams(window.location.search);
       return Boolean((sp.get('invitar') || sp.get('inviteEmail') || '').trim());
@@ -98,14 +63,54 @@ export const UIProvider: React.FC<{ children: ReactNode }> = ({ children }) => {
       return false;
     }
   });
-  const [isHitosModalOpen, setIsHitosModalOpen] = useState<boolean>(false);
-  const [isPliegosModalOpen, setIsPliegosModalOpen] = useState<boolean>(false);
+  const [isHitosModalOpen, setIsHitosModalOpenRaw] = useState<boolean>(false);
+  const [isPliegosModalOpen, setIsPliegosModalOpenRaw] = useState<boolean>(false);
+
+  const setActiveTab = useCallback((tab: TabType) => {
+    startTransition(() => {
+      setActiveTabRaw(tab);
+    });
+  }, []);
+
+  const setSelectedFrenteFilter = useCallback((filter: string) => {
+    startTransition(() => {
+      setSelectedFrenteFilterRaw(filter);
+    });
+  }, []);
+
+  const setSelectedEstadoPlanoFilter = useCallback((filter: FiltroEstadoPlano) => {
+    startTransition(() => {
+      setSelectedEstadoPlanoFilterRaw(filter);
+    });
+  }, []);
+
+  const setSelectedPlanosSubVista = useCallback((vista: PlanosSubVista) => {
+    startTransition(() => {
+      setSelectedPlanosSubVistaRaw(vista);
+    });
+  }, []);
+
+  const setIsSettingsOpen = useCallback((open: boolean) => {
+    startTransition(() => {
+      setIsSettingsOpenRaw(open);
+    });
+  }, []);
+
+  const setIsHitosModalOpen = useCallback((open: boolean) => {
+    startTransition(() => {
+      setIsHitosModalOpenRaw(open);
+    });
+  }, []);
+
+  const setIsPliegosModalOpen = useCallback((open: boolean) => {
+    startTransition(() => {
+      setIsPliegosModalOpenRaw(open);
+    });
+  }, []);
 
   const value = useMemo<UIContextType>(
     () => ({
       activeTab,
-      renderedTab,
-      isTabTransitionPending,
       setActiveTab,
       selectedFrenteFilter,
       setSelectedFrenteFilter,
@@ -115,8 +120,6 @@ export const UIProvider: React.FC<{ children: ReactNode }> = ({ children }) => {
       setSelectedPlanosSubVista,
       connectionStatus,
       setConnectionStatus,
-      firestoreConnectionState,
-      reintentarConexionFirestore,
       isSyncing,
       setIsSyncing,
       isSettingsOpen,
@@ -125,23 +128,27 @@ export const UIProvider: React.FC<{ children: ReactNode }> = ({ children }) => {
       setIsHitosModalOpen,
       isPliegosModalOpen,
       setIsPliegosModalOpen,
+      isUiPending,
       invitedEmailHint,
     }),
     [
       activeTab,
-      renderedTab,
-      isTabTransitionPending,
       setActiveTab,
       selectedFrenteFilter,
+      setSelectedFrenteFilter,
       selectedEstadoPlanoFilter,
+      setSelectedEstadoPlanoFilter,
       selectedPlanosSubVista,
+      setSelectedPlanosSubVista,
       connectionStatus,
-      firestoreConnectionState,
-      reintentarConexionFirestore,
       isSyncing,
       isSettingsOpen,
+      setIsSettingsOpen,
       isHitosModalOpen,
+      setIsHitosModalOpen,
       isPliegosModalOpen,
+      setIsPliegosModalOpen,
+      isUiPending,
       invitedEmailHint,
     ]
   );

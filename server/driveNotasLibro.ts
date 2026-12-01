@@ -181,7 +181,80 @@ async function listarHijosCarpeta(folderId: string, accessToken: string): Promis
   return items;
 }
 
+async function buscarNotasGlobalesEnDrive(
+  accessToken: string
+): Promise<Array<{ file: DriveFileItem; rutaCarpeta: string }>> {
+  const encontrados = new Map<string, { file: DriveFileItem; rutaCarpeta: string }>();
 
+  // 1. Buscar carpetas dedicadas a Notas de Libro / Comunicaciones / NP / OS / NS
+  try {
+    const qFolders = encodeURIComponent(
+      `mimeType = '${MIME_FOLDER}' and trashed = false and (` +
+        `name contains 'Libro' or name contains 'libro' or ` +
+        `name contains 'Notas' or name contains 'notas' or ` +
+        `name contains 'Comunicaciones' or name contains 'comunicaciones' or ` +
+        `name contains 'Orden de Servicio' or name contains 'Ordenes de Servicio' or ` +
+        `name contains 'Nota de Pedido' or name contains 'Notas de Pedido' or ` +
+        `name contains 'Nota de Servicio' or name contains 'Notas de Servicio'` +
+        `)`
+    );
+    const fields = encodeURIComponent('files(id,name,mimeType,modifiedTime)');
+    const resFolders = await driveFetchJson<{ files?: DriveFileItem[] }>(
+      `https://www.googleapis.com/drive/v3/files?q=${qFolders}&fields=${fields}&pageSize=30&supportsAllDrives=true&includeItemsFromAllDrives=true`,
+      accessToken
+    );
+
+    for (const folder of resFolders.files || []) {
+      const hijos = await listarHijosCarpeta(folder.id, accessToken);
+      for (const h of hijos) {
+        if (h.mimeType !== MIME_FOLDER && esArchivoSoportadoNotaLibro(h) && tieneCodigoDeNotaEnNombre(h.name)) {
+          encontrados.set(h.id, { file: h, rutaCarpeta: folder.name });
+        } else if (h.mimeType === MIME_FOLDER) {
+          const subHijos = await listarHijosCarpeta(h.id, accessToken);
+          for (const sh of subHijos) {
+            if (sh.mimeType !== MIME_FOLDER && esArchivoSoportadoNotaLibro(sh) && tieneCodigoDeNotaEnNombre(sh.name)) {
+              encontrados.set(sh.id, { file: sh, rutaCarpeta: `${folder.name} / ${h.name}` });
+            }
+          }
+        }
+      }
+    }
+  } catch (err) {
+    console.warn('[DriveNotasLibro] Aviso buscando carpetas globales:', err);
+  }
+
+  // 2. Buscar archivos individuales NP / OS / NS / Notas de Pedido / Ordenes de Servicio
+  try {
+    const qFiles = encodeURIComponent(
+      `mimeType != '${MIME_FOLDER}' and trashed = false and (` +
+        `name contains 'Nota de Pedido' or name contains 'NOTA DE PEDIDO' or ` +
+        `name contains 'Orden de Servicio' or name contains 'ORDEN DE SERVICIO' or ` +
+        `name contains 'Nota de Servicio' or name contains 'NOTA DE SERVICIO' or ` +
+        `name contains 'NP-' or name contains 'NP ' or ` +
+        `name contains 'OS-' or name contains 'OS ' or ` +
+        `name contains 'NS-' or name contains 'NS ' or ` +
+        `name contains 'TRANSNOA'` +
+        `)`
+    );
+    const fields = encodeURIComponent(
+      'files(id,name,mimeType,modifiedTime,webViewLink,size,parents)'
+    );
+    const resFiles = await driveFetchJson<{ files?: DriveFileItem[] }>(
+      `https://www.googleapis.com/drive/v3/files?q=${qFiles}&fields=${fields}&pageSize=120&orderBy=modifiedTime desc&supportsAllDrives=true&includeItemsFromAllDrives=true`,
+      accessToken
+    );
+
+    for (const f of resFiles.files || []) {
+      if (esArchivoSoportadoNotaLibro(f) && tieneCodigoDeNotaEnNombre(f.name) && !encontrados.has(f.id)) {
+        encontrados.set(f.id, { file: f, rutaCarpeta: 'Búsqueda en Google Drive' });
+      }
+    }
+  } catch (err) {
+    console.warn('[DriveNotasLibro] Aviso buscando archivos globales:', err);
+  }
+
+  return Array.from(encontrados.values());
+}
 
 async function descargarTextoNotaDrive(
   file: DriveFileItem,
@@ -423,7 +496,15 @@ export async function sincronizarNotasLibroDesdeGoogleDrive(params: {
       console.warn('[DriveNotasLibro] Aviso escaneando carpeta raíz:', err?.message || err);
     }
 
-    // Escaneo acotado estrictamente al árbol de la carpeta configurada (sin búsqueda global en todo Drive)
+    // Solo buscar globalmente si se usa la carpeta raíz por defecto y halló muy pocas notas
+    if (!esCarpetaEspecifica && candidatosMap.size < 3) {
+      const globales = await buscarNotasGlobalesEnDrive(accessToken);
+      for (const g of globales) {
+        if (!candidatosMap.has(g.file.id)) {
+          candidatosMap.set(g.file.id, g);
+        }
+      }
+    }
 
     // Al forzar relectura completa, limpiar PDFs previos de Drive sin código de nota (respetando ediciones manuales)
     if (forzarRelectura) {

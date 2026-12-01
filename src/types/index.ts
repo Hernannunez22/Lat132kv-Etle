@@ -9,8 +9,7 @@ export type FiltroEstadoPlano =
   | 'aprobados_todos'
   | 'aprobado'
   | 'aprobado_con_observaciones'
-  | 'en_revision'
-  | 'pendiente_emision';
+  | 'en_revision';
 
 export type PlanosSubVista = 'planos' | 'equipamiento';
 
@@ -46,15 +45,15 @@ export interface Plano {
   disciplina: string;
   revision: string;
   proyecto: string;
+  frenteId?: string;
   estado?: string;
   selloApc?: boolean;
-  emitido?: boolean;
+  conciliadoDrive?: boolean;
   urlDrive?: string;
   urlR2?: string;
   fecha?: string;
   fechaDocumento?: string;
   fechaSubida?: string;
-  driveModifiedTime?: string;
   ordenServicioCodigo?: string;
   observacionesAprobacion?: string;
 }
@@ -428,5 +427,58 @@ export interface DriveConnectionState {
   sugerencia?: string;
   error?: string | null;
   ultimaVerificacion?: string | null;
+}
+
+export type TipoDocumentoInforme =
+  | 'plano'
+  | 'equipamiento'
+  | 'nota_libro'
+  | 'minuta'
+  | 'interferencia'
+  | 'campo';
+
+export type CadenciaInforme = 'semanal' | 'mensual' | 'personalizado' | 'acumulado';
+
+export type AudienciaInforme =
+  | 'ejecutivo_comitente'
+  | 'inspeccion_transnoa'
+  | 'interno_obra'
+  | 'auditoria_sla';
+
+export type SeccionInformeId =
+  | 'kpis_comparativa'
+  | 'flujo_temporal'
+  | 'planos'
+  | 'equipamiento'
+  | 'notas_libro'
+  | 'minutas'
+  | 'interferencias'
+  | 'hitos_accion';
+
+export interface RegistroDocumentalInforme {
+  id: string;
+  tipo: TipoDocumentoInforme;
+  subtipo: string;
+  codigo: string;
+  titulo: string;
+  frente: string;
+  disciplinaOArea: string;
+  estado: string;
+  esAprobado: boolean;
+  fechaIso: string;
+  semanaKey: string;
+  mesKey: string;
+  urlDrive?: string;
+  detalle?: string;
+}
+
+export interface InformeGuardadoItem {
+  id: string;
+  titulo: string;
+  fecha: string;
+  cadencia?: CadenciaInforme | string;
+  periodoLabel?: string;
+  fuente?: string;
+  markdown?: string;
 }
 

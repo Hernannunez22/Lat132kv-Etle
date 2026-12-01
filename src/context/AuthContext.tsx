@@ -15,7 +15,7 @@ import {
   GeminiPrecisionState,
   PoliticaLimiteModelo,
 } from '../types';
-import { auth, authPersistenceReady, isFirestoreOfflineError } from '../firebase';
+import { auth, authPersistenceReady } from '../firebase';
 import { apiFetch, readJsonResponse } from '../utils/apiClient';
 import {
   clearDriveExpiredNotice,
@@ -33,8 +33,6 @@ import {
 } from '../utils/corporateAuth';
 import {
   BOOTSTRAP_ADMIN_EMAIL,
-  DEFAULT_WORKSPACE_ID,
-  FIRESTORE_AUTO_SYNC_WRITES,
   WorkspaceIAControlState,
   WorkspaceInviteRecord,
   WorkspaceSessionInfo,
@@ -351,7 +349,7 @@ export const AuthProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
     const unsubControl = subscribeWorkspaceIAControl(cloudSession.workspaceId, val => {
       setFirestoreIAControl(val);
       if (val === null) {
-        if (FIRESTORE_AUTO_SYNC_WRITES && esMaestroSess && !masterInitSeededRef.current) {
+        if (esMaestroSess && !masterInitSeededRef.current) {
           masterInitSeededRef.current = true;
           void setWorkspaceIAControl(cloudSession, {
             modelosPagosHabilitados: false,
@@ -417,13 +415,12 @@ export const AuthProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
         return 'verificacion-pendiente';
       }
 
+      setFirebaseUid(user.uid);
       setCloudSyncStatus('conectando');
 
       try {
         const session = await bootstrapWorkspaceForUser(user);
         if (isCancelled?.()) return 'sin-sesion';
-
-        setFirebaseUid(user.uid);
 
         if (!session) {
           setCloudSession(null);
@@ -436,59 +433,16 @@ export const AuthProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
         setCloudSession(session);
         cloudSessionRef.current = session;
         setCloudSyncStatus('sincronizado');
-        setConnectionStatus('Drive Directo ✓');
+        setConnectionStatus('Nube Sync ✓');
         return 'sincronizado';
       } catch (err) {
-        const emailClean = (user.email || '').toLowerCase().trim();
-        const fallbackSession: WorkspaceSessionInfo = {
-          workspaceId: DEFAULT_WORKSPACE_ID,
-          uid: user.uid,
-          email: emailClean,
-          role: emailClean === BOOTSTRAP_ADMIN_EMAIL ? 'admin' : 'engineer',
-          memberUids: [user.uid],
-          workspaceExists: true,
-        };
-        if (isFirestoreOfflineError(err)) {
-          console.warn(
-            '[FirestoreSync] Firestore no disponible; operando en Modo Directo Google Drive + caché local.'
-          );
-        } else {
-          console.warn('[FirestoreSync] Fallback a Modo Directo Google Drive:', err);
-        }
-        setFirebaseUid(user.uid);
-        setCloudSession(fallbackSession);
-        cloudSessionRef.current = fallbackSession;
-        setCloudSyncStatus('sincronizado');
-        setConnectionStatus('Drive Directo ✓');
-        return 'sincronizado';
+        console.error('[FirestoreSync] Error conectando nube:', err);
+        setCloudSyncStatus('error');
+        return 'acceso-pendiente';
       }
     },
     [setConnectionStatus]
   );
-
-  // Reintento automático si Firestore estuvo temporalmente sin conexión y vuelve la red
-  useEffect(() => {
-    if (cloudSyncStatus !== 'error') return;
-    let cancelled = false;
-    const retryIfReady = () => {
-      if (cancelled) return;
-      const currentUser = auth.currentUser;
-      if (currentUser && currentUser.emailVerified) {
-        void attachUserToWorkspace(currentUser, () => cancelled);
-      }
-    };
-    const timer = setTimeout(retryIfReady, 6000);
-    if (typeof window !== 'undefined') {
-      window.addEventListener('online', retryIfReady);
-    }
-    return () => {
-      cancelled = true;
-      clearTimeout(timer);
-      if (typeof window !== 'undefined') {
-        window.removeEventListener('online', retryIfReady);
-      }
-    };
-  }, [cloudSyncStatus, attachUserToWorkspace]);
 
   // Escucha Firebase Auth con browserLocalPersistence garantizado para mantener la sesión tras recargas/cierres
   useEffect(() => {

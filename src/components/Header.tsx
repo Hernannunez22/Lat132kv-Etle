@@ -1,5 +1,8 @@
-import React, { useState } from 'react';
-import { useApp } from '../context/AppContext';
+import React, { startTransition, useState } from 'react';
+import { useUI } from '../context/UIContext';
+import { useAuth } from '../context/AuthContext';
+import { useObra } from '../context/ObraContext';
+import { usePliegos } from '../context/PliegosContext';
 import {
   FileText,
   Clock,
@@ -20,40 +23,41 @@ export const Header: React.FC = () => {
     activeTab,
     setActiveTab,
     connectionStatus,
-    firestoreConnectionState,
-    reintentarConexionFirestore,
-    cloudSyncStatus,
-    cloudUserEmail,
-    reintentarConexionNube,
     isSyncing,
-    sincronizarDatos,
     setIsSettingsOpen,
-    pliegosReales,
     setIsPliegosModalOpen,
-    elencosMeta,
-    hasDriveToken,
-  } = useApp();
+  } = useUI();
+  const { cloudSyncStatus, cloudUserEmail, reintentarConexionNube } = useAuth();
+  const { sincronizarDatos } = useObra();
+  const { pliegosReales } = usePliegos();
 
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [retryingSync, setRetryingSync] = useState(false);
-  const [retryingFirestore, setRetryingFirestore] = useState(false);
 
   const handleAbrirSync = () => {
-    setIsSettingsOpen(true);
+    startTransition(() => setIsSettingsOpen(true));
   };
 
-  const handleReintentarRapido = async () => {
+  const handleSincronizarClick = () => {
+    window.setTimeout(() => {
+      void sincronizarDatos();
+    }, 0);
+  };
+
+  const handleReintentarRapido = () => {
     setRetryingSync(true);
-    try {
-      const next = await reintentarConexionNube();
-      if (next !== 'sincronizado') {
-        setIsSettingsOpen(true);
+    window.setTimeout(async () => {
+      try {
+        const next = await reintentarConexionNube();
+        if (next !== 'sincronizado') {
+          startTransition(() => setIsSettingsOpen(true));
+        }
+      } catch {
+        startTransition(() => setIsSettingsOpen(true));
+      } finally {
+        setRetryingSync(false);
       }
-    } catch {
-      setIsSettingsOpen(true);
-    } finally {
-      setRetryingSync(false);
-    }
+    }, 0);
   };
 
   const getSubtitle = () => {
@@ -73,24 +77,6 @@ export const Header: React.FC = () => {
 
   const isPendingState =
     cloudSyncStatus === 'verificacion-pendiente' || cloudSyncStatus === 'acceso-pendiente';
-  const isDirectDriveActive =
-    hasDriveToken ||
-    Boolean(elencosMeta?.ultimaSincronizacion) ||
-    connectionStatus.includes('Drive');
-  const isFirestoreOffline =
-    !isDirectDriveActive &&
-    (firestoreConnectionState.status === 'offline' ||
-      firestoreConnectionState.status === 'cache' ||
-      firestoreConnectionState.fromCache);
-
-  const handleReintentarFirestore = async () => {
-    setRetryingFirestore(true);
-    try {
-      await reintentarConexionFirestore();
-    } finally {
-      setRetryingFirestore(false);
-    }
-  };
 
   return (
     <header className="bg-[#0f172a]/95 border-b border-slate-800/80 px-3 py-2.5 md:px-6 lg:px-8 md:py-3.5 shrink-0 z-40 backdrop-blur-xl relative">
@@ -108,7 +94,7 @@ export const Header: React.FC = () => {
                 </h1>
                 <span
                   className={`px-2 py-0.5 rounded-full text-[10px] font-mono font-bold border inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 ${
-                    isFirestoreOffline || isPendingState
+                    isPendingState
                       ? 'bg-amber-500/15 text-amber-300 border-amber-500/30'
                       : cloudSyncStatus === 'sincronizado'
                       ? 'bg-emerald-500/10 text-emerald-400 border-emerald-500/20'
@@ -117,7 +103,7 @@ export const Header: React.FC = () => {
                 >
                   <span
                     className={`w-1.5 h-1.5 rounded-full ${
-                      isFirestoreOffline || isPendingState
+                      isPendingState
                         ? 'bg-amber-400 animate-pulse'
                         : cloudSyncStatus === 'sincronizado'
                         ? `bg-emerald-400 ${isSyncing ? 'animate-ping' : 'animate-pulse'}`
@@ -138,8 +124,8 @@ export const Header: React.FC = () => {
         <div className="flex md:hidden items-center justify-between gap-2 pt-1 border-t border-slate-800/60">
           <button
             type="button"
-            onClick={() => setMobileMenuOpen(prev => !prev)}
-            className="px-3 py-1.5 rounded-xl bg-slate-800/80 hover:bg-slate-700 border border-slate-700/70 text-slate-200 text-xs font-semibold flex items-center gap-1.5 cursor-pointer whitespace-nowrap shrink-0"
+            onClick={() => startTransition(() => setMobileMenuOpen(prev => !prev))}
+            className="px-3 py-1.5 rounded-xl bg-slate-800/80 hover:bg-slate-700 active:scale-95 transition-transform border border-slate-700/70 text-slate-200 text-xs font-semibold flex items-center gap-1.5 cursor-pointer whitespace-nowrap shrink-0"
             aria-expanded={mobileMenuOpen}
             aria-label="Abrir menú de herramientas"
           >
@@ -157,7 +143,7 @@ export const Header: React.FC = () => {
               <button
                 type="button"
                 onClick={handleAbrirSync}
-                className="px-2.5 py-1.5 rounded-xl bg-emerald-950/70 border border-emerald-700/60 text-emerald-300 text-[11px] font-bold flex items-center gap-1 cursor-pointer shrink-0"
+                className="px-2.5 py-1.5 rounded-xl bg-emerald-950/70 border border-emerald-700/60 text-emerald-300 text-[11px] font-bold flex items-center gap-1 active:scale-95 transition-transform cursor-pointer shrink-0"
                 title={`Sincronizado en tiempo real (${cloudUserEmail || 'Nube'})`}
                 aria-label="Estado Nube Sync"
               >
@@ -168,7 +154,7 @@ export const Header: React.FC = () => {
               <button
                 type="button"
                 onClick={handleAbrirSync}
-                className="px-2.5 py-1.5 rounded-xl bg-amber-950/80 border border-amber-600/60 text-amber-200 text-[11px] font-bold flex items-center gap-1 cursor-pointer whitespace-nowrap shrink-0"
+                className="px-2.5 py-1.5 rounded-xl bg-amber-950/80 border border-amber-600/60 text-amber-200 text-[11px] font-bold flex items-center gap-1 active:scale-95 transition-transform cursor-pointer whitespace-nowrap shrink-0"
                 title="Finalizar verificación o autorización de correo"
               >
                 <AlertTriangle className="w-3.5 h-3.5 text-amber-400" />
@@ -178,7 +164,7 @@ export const Header: React.FC = () => {
               <button
                 type="button"
                 onClick={handleAbrirSync}
-                className="px-2.5 py-1.5 rounded-xl bg-indigo-950/90 hover:bg-indigo-900 border border-indigo-700 text-indigo-200 text-[11px] font-bold flex items-center gap-1 cursor-pointer whitespace-nowrap shrink-0"
+                className="px-2.5 py-1.5 rounded-xl bg-indigo-950/90 hover:bg-indigo-900 border border-indigo-700 text-indigo-200 text-[11px] font-bold flex items-center gap-1 active:scale-95 transition-transform cursor-pointer whitespace-nowrap shrink-0"
                 title="Conectar Correo Corporativo o Google para sincronizar dispositivos"
               >
                 <CloudOff className="w-3.5 h-3.5 text-indigo-400" />
@@ -188,8 +174,8 @@ export const Header: React.FC = () => {
 
             <button
               type="button"
-              onClick={() => setIsSettingsOpen(true)}
-              className="p-2 rounded-xl bg-slate-800/80 hover:bg-slate-700 active:scale-95 text-slate-300 text-xs border border-slate-700/60 transition-all shadow-sm cursor-pointer shrink-0"
+              onClick={() => startTransition(() => setIsSettingsOpen(true))}
+              className="p-2 rounded-xl bg-slate-800/80 hover:bg-slate-700 active:scale-95 transition-transform text-slate-300 text-xs border border-slate-700/60 shadow-sm cursor-pointer shrink-0"
               title="Ajustes de Conexión (Nube / Correo / API / R2)"
               aria-label="Configuración"
             >
@@ -198,9 +184,9 @@ export const Header: React.FC = () => {
 
             <button
               type="button"
-              onClick={() => sincronizarDatos()}
+              onClick={handleSincronizarClick}
               disabled={isSyncing}
-              className="px-3 py-2 rounded-xl bg-gradient-to-r from-sky-600 to-blue-600 hover:from-sky-500 hover:to-blue-500 active:scale-95 text-white text-xs font-bold shadow-md shadow-sky-600/20 flex items-center gap-1.5 transition-all cursor-pointer disabled:opacity-60 whitespace-nowrap shrink-0"
+              className="px-3 py-2 rounded-xl bg-gradient-to-r from-sky-600 to-blue-600 hover:from-sky-500 hover:to-blue-500 active:scale-95 transition-transform text-white text-xs font-bold shadow-md shadow-sky-600/20 flex items-center gap-1.5 cursor-pointer disabled:opacity-60 whitespace-nowrap shrink-0"
             >
               <RefreshCw className={`w-3.5 h-3.5 ${isSyncing ? 'animate-spin' : ''}`} />
               <span>{isSyncing ? 'Sincronizando' : 'Sincronizar'}</span>
@@ -212,8 +198,9 @@ export const Header: React.FC = () => {
         <div className="hidden md:flex items-center gap-2 shrink-0">
           {cloudSyncStatus === 'sincronizado' ? (
             <button
+              type="button"
               onClick={handleAbrirSync}
-              className="px-2.5 py-1.5 rounded-xl bg-emerald-950/70 hover:bg-emerald-900/70 border border-emerald-700/60 text-emerald-300 text-[11px] font-bold transition-all flex items-center gap-1.5 cursor-pointer whitespace-nowrap shrink-0"
+              className="px-2.5 py-1.5 rounded-xl bg-emerald-950/70 hover:bg-emerald-900/70 border border-emerald-700/60 text-emerald-300 text-[11px] font-bold active:scale-95 transition-transform flex items-center gap-1.5 cursor-pointer whitespace-nowrap shrink-0"
               title={`Sincronizado en tiempo real entre dispositivos (${cloudUserEmail || ''})`}
             >
               <Cloud className="w-3.5 h-3.5" />
@@ -221,8 +208,9 @@ export const Header: React.FC = () => {
             </button>
           ) : isPendingState ? (
             <button
+              type="button"
               onClick={handleAbrirSync}
-              className="px-2.5 py-1.5 rounded-xl bg-amber-950/80 hover:bg-amber-900/80 border border-amber-600/60 text-amber-200 text-[11px] font-bold transition-all flex items-center gap-1.5 cursor-pointer whitespace-nowrap shrink-0"
+              className="px-2.5 py-1.5 rounded-xl bg-amber-950/80 hover:bg-amber-900/80 border border-amber-600/60 text-amber-200 text-[11px] font-bold active:scale-95 transition-transform flex items-center gap-1.5 cursor-pointer whitespace-nowrap shrink-0"
               title={`Cuenta ${cloudUserEmail || ''}: completar paso pendiente para activar Sync`}
             >
               <MailCheck className="w-3.5 h-3.5 text-amber-400" />
@@ -232,8 +220,9 @@ export const Header: React.FC = () => {
             </button>
           ) : (
             <button
+              type="button"
               onClick={handleAbrirSync}
-              className="px-2.5 py-1.5 rounded-xl bg-indigo-950/90 hover:bg-indigo-900 border border-indigo-700 text-indigo-200 text-[11px] font-bold transition-all flex items-center gap-1.5 cursor-pointer whitespace-nowrap shrink-0"
+              className="px-2.5 py-1.5 rounded-xl bg-indigo-950/90 hover:bg-indigo-900 border border-indigo-700 text-indigo-200 text-[11px] font-bold active:scale-95 transition-transform flex items-center gap-1.5 cursor-pointer whitespace-nowrap shrink-0"
               title="Iniciar sesión con Correo Corporativo o Google para sincronizar dispositivos"
             >
               <CloudOff className="w-3.5 h-3.5 text-indigo-400" />
@@ -242,8 +231,9 @@ export const Header: React.FC = () => {
           )}
 
           <button
-            onClick={() => setIsPliegosModalOpen(true)}
-            className="px-3 py-1.5 rounded-xl bg-sky-950/80 hover:bg-sky-900 border border-sky-800 text-sky-300 text-xs font-bold transition-all shadow-sm flex items-center gap-1.5 cursor-pointer whitespace-nowrap shrink-0"
+            type="button"
+            onClick={() => startTransition(() => setIsPliegosModalOpen(true))}
+            className="px-3 py-1.5 rounded-xl bg-sky-950/80 hover:bg-sky-900 border border-sky-800 text-sky-300 text-xs font-bold active:scale-95 transition-transform shadow-sm flex items-center gap-1.5 cursor-pointer whitespace-nowrap shrink-0"
             title="Cargar y Gestionar Pliegos Reales (PDF / Word / Texto)"
           >
             <BookOpen className="w-3.5 h-3.5" />
@@ -260,16 +250,18 @@ export const Header: React.FC = () => {
           </button>
 
           <button
-            onClick={() => setActiveTab('informes')}
-            className="px-3 py-1.5 rounded-xl bg-emerald-950/80 hover:bg-emerald-900 border border-emerald-800 text-emerald-300 text-xs font-bold transition-all shadow-sm flex items-center gap-1.5 cursor-pointer whitespace-nowrap shrink-0"
+            type="button"
+            onClick={() => startTransition(() => setActiveTab('informes'))}
+            className="px-3 py-1.5 rounded-xl bg-emerald-950/80 hover:bg-emerald-900 border border-emerald-800 text-emerald-300 text-xs font-bold active:scale-95 transition-transform shadow-sm flex items-center gap-1.5 cursor-pointer whitespace-nowrap shrink-0"
           >
             <FileText className="w-3.5 h-3.5" />
             <span>Generar Informe</span>
           </button>
 
           <button
-            onClick={() => setActiveTab('hitos')}
-            className="px-3 py-1.5 rounded-xl bg-amber-950/80 hover:bg-amber-900 border border-amber-800 text-amber-300 text-xs font-bold transition-all shadow-sm flex items-center gap-1.5 cursor-pointer whitespace-nowrap shrink-0"
+            type="button"
+            onClick={() => startTransition(() => setActiveTab('hitos'))}
+            className="px-3 py-1.5 rounded-xl bg-amber-950/80 hover:bg-amber-900 border border-amber-800 text-amber-300 text-xs font-bold active:scale-95 transition-transform shadow-sm flex items-center gap-1.5 cursor-pointer whitespace-nowrap shrink-0"
           >
             <Clock className="w-3.5 h-3.5" />
             <span>Hitos</span>
@@ -278,17 +270,19 @@ export const Header: React.FC = () => {
           <PWAInstallButton />
 
           <button
-            onClick={() => setIsSettingsOpen(true)}
-            className="p-2 rounded-xl bg-slate-800/70 hover:bg-slate-700 active:scale-95 text-slate-300 text-xs border border-slate-700/60 transition-all shadow-sm cursor-pointer shrink-0"
+            type="button"
+            onClick={() => startTransition(() => setIsSettingsOpen(true))}
+            className="p-2 rounded-xl bg-slate-800/70 hover:bg-slate-700 active:scale-95 transition-transform text-slate-300 text-xs border border-slate-700/60 shadow-sm cursor-pointer shrink-0"
             title="Ajustes de Conexión (Nube / Correo / API / R2)"
           >
             <Settings className="w-4 h-4" />
           </button>
 
           <button
-            onClick={() => sincronizarDatos()}
+            type="button"
+            onClick={handleSincronizarClick}
             disabled={isSyncing}
-            className="px-3.5 py-2 rounded-xl bg-gradient-to-r from-sky-600 to-blue-600 hover:from-sky-500 hover:to-blue-500 active:scale-95 text-white text-xs font-bold shadow-md shadow-sky-600/20 flex items-center gap-1.5 transition-all cursor-pointer disabled:opacity-60 whitespace-nowrap shrink-0"
+            className="px-3.5 py-2 rounded-xl bg-gradient-to-r from-sky-600 to-blue-600 hover:from-sky-500 hover:to-blue-500 active:scale-95 transition-transform text-white text-xs font-bold shadow-md shadow-sky-600/20 flex items-center gap-1.5 cursor-pointer disabled:opacity-60 whitespace-nowrap shrink-0"
           >
             <RefreshCw className={`w-3.5 h-3.5 ${isSyncing ? 'animate-spin' : ''}`} />
             <span>{isSyncing ? 'Sincronizando' : 'Sincronizar'}</span>
@@ -318,42 +312,18 @@ export const Header: React.FC = () => {
               type="button"
               disabled={retryingSync}
               onClick={handleReintentarRapido}
-              className="px-2.5 py-1 rounded-lg bg-amber-600 hover:bg-amber-500 text-white text-[10px] font-bold cursor-pointer disabled:opacity-60"
+              className="px-2.5 py-1 rounded-lg bg-amber-600 hover:bg-amber-500 active:scale-95 transition-transform text-white text-[10px] font-bold cursor-pointer disabled:opacity-60"
             >
               {retryingSync ? 'Verificando...' : 'Reintentar Sync'}
             </button>
             <button
               type="button"
               onClick={handleAbrirSync}
-              className="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 text-[10px] font-semibold cursor-pointer"
+              className="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 active:scale-95 transition-transform border border-slate-700 text-slate-200 text-[10px] font-semibold cursor-pointer"
             >
               Opciones
             </button>
           </div>
-        </div>
-      )}
-
-      {/* Aviso explícito cuando Firestore está desconectado o sirviendo caché offline */}
-      {isFirestoreOffline && (
-        <div className="mt-2 rounded-xl bg-rose-950/55 border border-rose-500/45 px-3 py-1.5 flex flex-wrap items-center justify-between gap-2 text-[11px] text-rose-100">
-          <div className="flex items-center gap-2 min-w-0">
-            <CloudOff className="w-3.5 h-3.5 text-rose-400 shrink-0" />
-            <span className="truncate">
-              {firestoreConnectionState.status === 'offline'
-                ? 'Cloud Firestore sin respuesta del servidor — Guardado en la nube bloqueado para evitar sobrescrituras.'
-                : 'Firestore operando desde caché offline — Guardado automático bloqueado hasta confirmar conexión real.'}
-              {firestoreConnectionState.lastError ? ` (${firestoreConnectionState.lastError})` : ''}
-            </span>
-          </div>
-          <button
-            type="button"
-            disabled={retryingFirestore}
-            onClick={handleReintentarFirestore}
-            className="px-2.5 py-1 rounded-lg bg-rose-600 hover:bg-rose-500 text-white text-[10px] font-bold cursor-pointer disabled:opacity-60 inline-flex items-center gap-1 shrink-0"
-          >
-            <RefreshCw className={`w-3 h-3 ${retryingFirestore ? 'animate-spin' : ''}`} />
-            <span>{retryingFirestore ? 'Reconectando...' : 'Reconectar Firestore'}</span>
-          </button>
         </div>
       )}
 
@@ -371,7 +341,7 @@ export const Header: React.FC = () => {
                 setMobileMenuOpen(false);
                 handleAbrirSync();
               }}
-              className={`w-full px-3 py-2.5 rounded-xl border text-xs font-bold flex items-center justify-between gap-2 cursor-pointer ${
+              className={`w-full px-3 py-2.5 rounded-xl border text-xs font-bold flex items-center justify-between gap-2 active:scale-95 transition-transform cursor-pointer ${
                 cloudSyncStatus === 'sincronizado'
                   ? 'bg-emerald-950/70 border-emerald-700 text-emerald-300'
                   : isPendingState
@@ -399,9 +369,9 @@ export const Header: React.FC = () => {
               type="button"
               onClick={() => {
                 setMobileMenuOpen(false);
-                setIsPliegosModalOpen(true);
+                startTransition(() => setIsPliegosModalOpen(true));
               }}
-              className="w-full px-3 py-2.5 rounded-xl bg-sky-950/80 hover:bg-sky-900 border border-sky-800 text-sky-300 text-xs font-bold flex items-center justify-between gap-2 cursor-pointer"
+              className="w-full px-3 py-2.5 rounded-xl bg-sky-950/80 hover:bg-sky-900 border border-sky-800 text-sky-300 text-xs font-bold flex items-center justify-between gap-2 active:scale-95 transition-transform cursor-pointer"
             >
               <span className="flex items-center gap-2">
                 <BookOpen className="w-4 h-4 shrink-0" />
@@ -423,9 +393,9 @@ export const Header: React.FC = () => {
                 type="button"
                 onClick={() => {
                   setMobileMenuOpen(false);
-                  setActiveTab('hitos');
+                  startTransition(() => setActiveTab('hitos'));
                 }}
-                className="px-3 py-2.5 rounded-xl bg-amber-950/80 hover:bg-amber-900 border border-amber-800 text-amber-300 text-xs font-bold flex items-center justify-center gap-1.5 cursor-pointer"
+                className="px-3 py-2.5 rounded-xl bg-amber-950/80 hover:bg-amber-900 border border-amber-800 text-amber-300 text-xs font-bold flex items-center justify-center gap-1.5 active:scale-95 transition-transform cursor-pointer"
               >
                 <Clock className="w-4 h-4 shrink-0" />
                 <span>Hitos</span>
@@ -435,9 +405,9 @@ export const Header: React.FC = () => {
                 type="button"
                 onClick={() => {
                   setMobileMenuOpen(false);
-                  setActiveTab('informes');
+                  startTransition(() => setActiveTab('informes'));
                 }}
-                className="px-3 py-2.5 rounded-xl bg-emerald-950/80 hover:bg-emerald-900 border border-emerald-800 text-emerald-300 text-xs font-bold flex items-center justify-center gap-1.5 cursor-pointer"
+                className="px-3 py-2.5 rounded-xl bg-emerald-950/80 hover:bg-emerald-900 border border-emerald-800 text-emerald-300 text-xs font-bold flex items-center justify-center gap-1.5 active:scale-95 transition-transform cursor-pointer"
               >
                 <FileText className="w-4 h-4 shrink-0" />
                 <span>Informes</span>

@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { startTransition, useDeferredValue, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Search,
   CheckCircle2,
@@ -29,6 +29,8 @@ interface EquipamientoAprobadoPanelProps {
 type FiltroEstadoEquip = 'aprobados' | 'rechazados' | 'todos';
 type FiltroCategoriaEquip = 'Todas' | CategoriaEquipamiento;
 
+const PAGE_SIZE = 30;
+
 const CATEGORIAS_ORDEN: CategoriaEquipamiento[] = [
   'Seccionadores',
   'Descargadores',
@@ -48,12 +50,19 @@ export const EquipamientoAprobadoPanel: React.FC<EquipamientoAprobadoPanelProps>
   syncAviso,
 }) => {
   const [searchQuery, setSearchQuery] = useState('');
+  const deferredSearchQuery = useDeferredValue(searchQuery);
   const [filtroEstado, setFiltroEstado] = useState<FiltroEstadoEquip>('aprobados');
   const [filtroCategoria, setFiltroCategoria] = useState<FiltroCategoriaEquip>('Todas');
   const [filtroFrente, setFiltroFrente] = useState<(typeof FRENTES_EQUIP)[number]>('TODOS');
+  const [visibleCount, setVisibleCount] = useState(PAGE_SIZE);
+  const loadMoreSentinelRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    setVisibleCount(PAGE_SIZE);
+  }, [deferredSearchQuery, filtroEstado, filtroCategoria, filtroFrente]);
 
   const itemsPorFrenteYTexto = useMemo(() => {
-    const q = searchQuery.toLowerCase().trim();
+    const q = deferredSearchQuery.toLowerCase().trim();
     return items.filter(item => {
       if (filtroFrente !== 'TODOS') {
         const fUpper = item.frente.toUpperCase();
@@ -77,7 +86,7 @@ export const EquipamientoAprobadoPanel: React.FC<EquipamientoAprobadoPanelProps>
         .toLowerCase();
       return haystack.includes(q);
     });
-  }, [items, filtroFrente, searchQuery]);
+  }, [items, filtroFrente, deferredSearchQuery]);
 
   const conteosEstado = useMemo(() => {
     let aprobados = 0;
@@ -126,6 +135,30 @@ export const EquipamientoAprobadoPanel: React.FC<EquipamientoAprobadoPanelProps>
     if (filtroCategoria === 'Todas') return itemsPorEstado;
     return itemsPorEstado.filter(i => i.categoria === filtroCategoria);
   }, [itemsPorEstado, filtroCategoria]);
+
+  const visibles = useMemo(
+    () => filtradosFinal.slice(0, visibleCount),
+    [filtradosFinal, visibleCount]
+  );
+  const restantes = Math.max(0, filtradosFinal.length - visibles.length);
+
+  useEffect(() => {
+    if (restantes <= 0) return;
+    const node = loadMoreSentinelRef.current;
+    if (!node || typeof IntersectionObserver === 'undefined') return;
+    const observer = new IntersectionObserver(
+      entries => {
+        if (entries[0]?.isIntersecting) {
+          startTransition(() => {
+            setVisibleCount(v => v + PAGE_SIZE);
+          });
+        }
+      },
+      { rootMargin: '240px' }
+    );
+    observer.observe(node);
+    return () => observer.disconnect();
+  }, [restantes]);
 
   // Resumen global de aprobados para barra informativa superior
   const resumenAprobadosGlobal = useMemo(() => {
@@ -177,7 +210,7 @@ export const EquipamientoAprobadoPanel: React.FC<EquipamientoAprobadoPanelProps>
                 href={folderGlobalUrl}
                 target="_blank"
                 rel="noopener noreferrer"
-                className="px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-sky-300 text-[11px] font-semibold inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 transition-colors"
+                className="px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-sky-300 text-[11px] font-semibold inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 active:scale-95 transition-transform transition-colors"
                 title="Abrir carpeta de especificaciones de fabricantes en Google Drive"
               >
                 <FolderOpen className="w-3.5 h-3.5 text-sky-400" />
@@ -219,11 +252,13 @@ export const EquipamientoAprobadoPanel: React.FC<EquipamientoAprobadoPanelProps>
           </span>
           <button
             type="button"
-            onClick={() => {
-              setFiltroEstado('aprobados');
-              setFiltroCategoria('Todas');
-            }}
-            className={`px-2.5 py-1.5 rounded-lg text-xs font-medium whitespace-nowrap shrink-0 cursor-pointer inline-flex items-center gap-1.5 transition-colors ${
+            onClick={() =>
+              startTransition(() => {
+                setFiltroEstado('aprobados');
+                setFiltroCategoria('Todas');
+              })
+            }
+            className={`px-2.5 py-1.5 rounded-lg text-xs font-medium whitespace-nowrap shrink-0 cursor-pointer inline-flex items-center gap-1.5 active:scale-95 transition-transform transition-colors ${
               filtroEstado === 'aprobados'
                 ? 'bg-emerald-600 text-white border border-emerald-400 font-bold'
                 : 'bg-slate-800/80 hover:bg-slate-700 text-slate-300 border border-slate-700/70'
@@ -237,11 +272,13 @@ export const EquipamientoAprobadoPanel: React.FC<EquipamientoAprobadoPanelProps>
 
           <button
             type="button"
-            onClick={() => {
-              setFiltroEstado('rechazados');
-              setFiltroCategoria('Todas');
-            }}
-            className={`px-2.5 py-1.5 rounded-lg text-xs font-medium whitespace-nowrap shrink-0 cursor-pointer inline-flex items-center gap-1.5 transition-colors ${
+            onClick={() =>
+              startTransition(() => {
+                setFiltroEstado('rechazados');
+                setFiltroCategoria('Todas');
+              })
+            }
+            className={`px-2.5 py-1.5 rounded-lg text-xs font-medium whitespace-nowrap shrink-0 cursor-pointer inline-flex items-center gap-1.5 active:scale-95 transition-transform transition-colors ${
               filtroEstado === 'rechazados'
                 ? 'bg-rose-600 text-white border border-rose-400 font-bold'
                 : 'bg-slate-800/80 hover:bg-slate-700 text-slate-300 border border-slate-700/70'
@@ -255,11 +292,13 @@ export const EquipamientoAprobadoPanel: React.FC<EquipamientoAprobadoPanelProps>
 
           <button
             type="button"
-            onClick={() => {
-              setFiltroEstado('todos');
-              setFiltroCategoria('Todas');
-            }}
-            className={`px-2.5 py-1.5 rounded-lg text-xs font-medium whitespace-nowrap shrink-0 cursor-pointer inline-flex items-center gap-1.5 transition-colors ${
+            onClick={() =>
+              startTransition(() => {
+                setFiltroEstado('todos');
+                setFiltroCategoria('Todas');
+              })
+            }
+            className={`px-2.5 py-1.5 rounded-lg text-xs font-medium whitespace-nowrap shrink-0 cursor-pointer inline-flex items-center gap-1.5 active:scale-95 transition-transform transition-colors ${
               filtroEstado === 'todos'
                 ? 'bg-sky-600 text-white border border-sky-400 font-bold'
                 : 'bg-slate-800/80 hover:bg-slate-700 text-slate-300 border border-slate-700/70'
@@ -279,8 +318,8 @@ export const EquipamientoAprobadoPanel: React.FC<EquipamientoAprobadoPanelProps>
           </span>
           <button
             type="button"
-            onClick={() => setFiltroCategoria('Todas')}
-            className={`px-2.5 py-1.5 rounded-lg text-xs font-medium whitespace-nowrap shrink-0 cursor-pointer transition-colors ${
+            onClick={() => startTransition(() => setFiltroCategoria('Todas'))}
+            className={`px-2.5 py-1.5 rounded-lg text-xs font-medium whitespace-nowrap shrink-0 cursor-pointer active:scale-95 transition-transform transition-colors ${
               filtroCategoria === 'Todas'
                 ? 'bg-sky-600 text-white font-bold'
                 : 'bg-slate-800/80 hover:bg-slate-700 text-slate-300 border border-slate-700/70'
@@ -295,8 +334,8 @@ export const EquipamientoAprobadoPanel: React.FC<EquipamientoAprobadoPanelProps>
               <button
                 key={cat}
                 type="button"
-                onClick={() => setFiltroCategoria(cat)}
-                className={`px-2.5 py-1.5 rounded-lg text-xs font-medium whitespace-nowrap shrink-0 cursor-pointer inline-flex items-center gap-1 transition-colors ${
+                onClick={() => startTransition(() => setFiltroCategoria(cat))}
+                className={`px-2.5 py-1.5 rounded-lg text-xs font-medium whitespace-nowrap shrink-0 cursor-pointer inline-flex items-center gap-1 active:scale-95 transition-transform transition-colors ${
                   active
                     ? 'bg-sky-600 text-white font-bold'
                     : 'bg-slate-800/80 hover:bg-slate-700 text-slate-300 border border-slate-700/70'
@@ -320,8 +359,8 @@ export const EquipamientoAprobadoPanel: React.FC<EquipamientoAprobadoPanelProps>
               <button
                 key={fr}
                 type="button"
-                onClick={() => setFiltroFrente(fr)}
-                className={`px-3 py-1.5 rounded-lg text-xs font-medium whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
+                onClick={() => startTransition(() => setFiltroFrente(fr))}
+                className={`px-3 py-1.5 rounded-lg text-xs font-medium whitespace-nowrap shrink-0 active:scale-95 transition-transform transition-colors cursor-pointer ${
                   active
                     ? 'bg-sky-600 text-white font-bold'
                     : 'bg-slate-800/80 hover:bg-slate-700 text-slate-300'
@@ -360,9 +399,9 @@ export const EquipamientoAprobadoPanel: React.FC<EquipamientoAprobadoPanelProps>
             {syncAviso && <span className="text-[10px] text-sky-300">{syncAviso}</span>}
             <button
               type="button"
-              onClick={onSincronizarDrive}
+              onClick={() => window.setTimeout(() => onSincronizarDrive(), 0)}
               disabled={sincronizando}
-              className="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-sky-300 text-[11px] font-semibold inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-60 whitespace-nowrap"
+              className="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-sky-300 text-[11px] font-semibold inline-flex items-center gap-1.5 active:scale-95 transition-transform cursor-pointer disabled:opacity-60 whitespace-nowrap"
             >
               <RefreshCw className={`w-3 h-3 ${sincronizando ? 'animate-spin' : ''}`} />
               <span>{sincronizando ? 'Sincronizando OS...' : 'Actualizar desde OS Drive'}</span>
@@ -392,7 +431,7 @@ export const EquipamientoAprobadoPanel: React.FC<EquipamientoAprobadoPanelProps>
         </div>
       ) : (
         <div className="space-y-2.5">
-          {filtradosFinal.map(item => {
+          {visibles.map(item => {
             const esAprobado =
               item.estado === 'aprobado' || item.estado === 'aprobado_con_observaciones';
             const esAprobadoConObs = item.estado === 'aprobado_con_observaciones';
@@ -510,8 +549,8 @@ export const EquipamientoAprobadoPanel: React.FC<EquipamientoAprobadoPanelProps>
                   <div className="flex flex-wrap items-center gap-2 self-end sm:self-auto">
                     <button
                       type="button"
-                      onClick={() => onAbrirOrdenServicio(item)}
-                      className="px-2.5 py-1 rounded-lg bg-sky-600 hover:bg-sky-500 text-white text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap transition-colors"
+                      onClick={() => startTransition(() => onAbrirOrdenServicio(item))}
+                      className="px-2.5 py-1 rounded-lg bg-sky-600 hover:bg-sky-500 text-white text-xs font-bold inline-flex items-center gap-1.5 active:scale-95 transition-transform cursor-pointer whitespace-nowrap transition-colors"
                     >
                       <FileCheck2 className="w-3.5 h-3.5" />
                       <span>Ver Orden de Servicio</span>
@@ -520,8 +559,10 @@ export const EquipamientoAprobadoPanel: React.FC<EquipamientoAprobadoPanelProps>
                     {item.notaOriginante && (
                       <button
                         type="button"
-                        onClick={() => onAbrirOrdenServicio(item, item.notaOriginante!)}
-                        className="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-medium border border-slate-700 inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap transition-colors"
+                        onClick={() =>
+                          startTransition(() => onAbrirOrdenServicio(item, item.notaOriginante!))
+                        }
+                        className="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-medium border border-slate-700 inline-flex items-center gap-1.5 active:scale-95 transition-transform cursor-pointer whitespace-nowrap transition-colors"
                         title="Ver Nota de Remisión de Especificaciones Técnicas de Equipos"
                       >
                         <span>Nota Originante</span>
@@ -533,7 +574,7 @@ export const EquipamientoAprobadoPanel: React.FC<EquipamientoAprobadoPanelProps>
                         href={item.driveCarpetaUrl}
                         target="_blank"
                         rel="noopener noreferrer"
-                        className="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-sky-300 text-xs font-medium border border-slate-700 inline-flex items-center gap-1 whitespace-nowrap transition-colors"
+                        className="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-sky-300 text-xs font-medium border border-slate-700 inline-flex items-center gap-1 active:scale-95 transition-transform whitespace-nowrap transition-colors"
                         title="Abrir carpeta compartida de especificaciones del fabricante"
                       >
                         <FolderOpen className="w-3 h-3 text-sky-400" />
@@ -546,6 +587,18 @@ export const EquipamientoAprobadoPanel: React.FC<EquipamientoAprobadoPanelProps>
               </div>
             );
           })}
+
+          {restantes > 0 && (
+            <div ref={loadMoreSentinelRef} className="pt-2 flex flex-col items-center gap-1.5">
+              <button
+                type="button"
+                onClick={() => startTransition(() => setVisibleCount(v => v + PAGE_SIZE))}
+                className="px-4 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-sky-300 text-xs font-bold border border-slate-700 active:scale-95 transition-transform cursor-pointer transition-colors"
+              >
+                Cargar más ({Math.min(PAGE_SIZE, restantes)} más · {restantes} restantes)
+              </button>
+            </div>
+          )}
         </div>
       )}
     </div>

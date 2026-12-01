@@ -196,4 +196,20 @@ export const DIRTY_DOZEN_TESTS: SecurityTestCase[] = [
     auth: { uid: 'u1', email: 'eng@example.com', email_verified: true },
     expected: 'ALLOWED',
   },
+  {
+    id: 19,
+    name: 'Ghost field injection on deterministic PlanoItem create',
+    collectionPath: '/workspaces/obra-132kv-principal/planos/LAT_L-EB-VQ-OC-PL-500',
+    operation: 'create',
+    auth: { uid: 'u1', email: 'eng@example.com', email_verified: true },
+    payload: {
+      id: 'LAT_L-EB-VQ-OC-PL-500',
+      codigo: 'L-EB-VQ-OC-PL-500',
+      frenteId: 'LAT',
+      conciliadoDrive: true,
+      ghostField: true,
+    },
+    expected: 'PERMISSION_DENIED',
+  },
 ];
+

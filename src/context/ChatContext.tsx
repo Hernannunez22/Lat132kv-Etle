@@ -35,6 +35,7 @@ import { useDrive } from './DriveContext';
 import { usePliegos } from './PliegosContext';
 import { useObra } from './ObraContext';
 import { useMinutas } from './MinutasContext';
+import { esDocumentoEquipamiento, esPlanoConciliadoEnDrive } from '../utils/planoAprobacion';
 
 export interface ChatContextType {
   chatMessages: MensajeChat[];
@@ -97,6 +98,7 @@ export const ChatProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
     interferencias,
     notasLibro,
     notasCampo,
+    totalPlanificados,
     hidratarNotasLibroEnServidorLocal,
   } = useObra();
   const { minutas, compromisosMinutas, notasPedido } = useMinutas();
@@ -358,27 +360,34 @@ export const ChatProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
 
   const construirContextoObra = useCallback(
     (consulta?: string) => {
-      const apcCount = planos.filter(p => p.selloApc).length;
+      const planosIngenieria = planos.filter(
+        p => !esDocumentoEquipamiento(p.codigo, p.descripcion)
+      );
+      const planosEmitidos = planosIngenieria.filter(esPlanoConciliadoEnDrive);
+      const apcCount = planosIngenieria.filter(
+        p => Boolean(p.selloApc) && !/observ/i.test(p.estado || '')
+      ).length;
       const resumenPorDisciplina: Record<string, { total: number; apc: number }> = {};
-      for (const p of planos) {
+      for (const p of planosEmitidos) {
         const disc = p.disciplina || 'General';
         if (!resumenPorDisciplina[disc]) resumenPorDisciplina[disc] = { total: 0, apc: 0 };
         resumenPorDisciplina[disc].total += 1;
-        if (p.selloApc) resumenPorDisciplina[disc].apc += 1;
+        if (p.selloApc && !/observ/i.test(p.estado || '')) resumenPorDisciplina[disc].apc += 1;
       }
 
-      // Buscar sobre TODOS los planos los que coincidan con la consulta + completar hasta 120 representativos
+      // Buscar sobre TODOS los planos de ingeniería los que coincidan con la consulta + completar hasta 120 representativos
       const tokensConsulta = (consulta || '')
         .toLowerCase()
         .split(/\s+/)
         .filter(t => t.length >= 2);
-      const planosOrdenados = [...planos]
+      const planosOrdenados = [...planosIngenieria]
         .map(p => {
           const txt = `${p.codigo} ${p.descripcion} ${p.disciplina} ${p.proyecto} ${p.estado || ''}`.toLowerCase();
           let sc = 0;
           for (const t of tokensConsulta) {
             if (txt.includes(t)) sc += 10;
           }
+          if (esPlanoConciliadoEnDrive(p)) sc += 2;
           return { p, sc };
         })
         .sort((a, b) => b.sc - a.sc)
@@ -391,12 +400,13 @@ export const ChatProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
           proyecto: p.proyecto,
           estado: p.estado,
           selloApc: p.selloApc,
+          conciliadoDrive: esPlanoConciliadoEnDrive(p),
         }));
 
       return {
         resumenPlanos: {
-          totalPlanificados: planos.length,
-          emitidos: planos.length,
+          totalPlanificados,
+          emitidos: planosEmitidos.length,
           conSelloApc: apcCount,
           porDisciplina: resumenPorDisciplina,
           planosRelevantesYCatalogo: planosOrdenados,
@@ -464,6 +474,7 @@ export const ChatProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
     },
     [
       planos,
+      totalPlanificados,
       hitos,
       interferencias,
       minutas,

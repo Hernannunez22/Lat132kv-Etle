@@ -15,13 +15,23 @@ import {
   NotaAudio,
   FotoCampo,
   NotaLibro,
+  EquipamientoAprobadoItem,
 } from '../types';
 import {
+  consolidarCatalogoPlanos,
+  esPlanoConciliadoEnDrive,
+  evaluarCatalogoPlanosBatch,
+  extraerEquipamientoAprobado,
+  type EvaluacionAprobacionPlano,
+} from '../utils/planoAprobacion';
+import { persistLocalStorageJsonAsync, scheduleIdleTask } from '../utils/idleTask';
+import {
+  TOTAL_PLANIFICADOS_CONTRATO_GLOBAL,
   PLANOS_INICIALES_FIJOS,
   HITOS_CONTRATUALES_INICIALES_FIJOS,
   INTERFERENCIAS_INICIALES,
-  TOTAL_PLANIFICADOS_CONTRATO_GLOBAL,
-  PLANIFICADOS_POR_FRENTE_CONTRATO,
+  esPlanoPlaceholderFijo,
+  resolveFrenteIdFromPlano,
 } from '../data/initialData';
 import { apiFetch, readJsonResponse, tryReadJsonResponse } from '../utils/apiClient';
 import {
@@ -30,19 +40,18 @@ import {
   getGoogleDriveAccessToken,
   runWithDriveToken,
   subscribeDriveToken,
-  setDriveNeedsReauth,
-  esErrorPermisoOAuthDrive,
 } from '../utils/googleAuth';
-import { isFirestoreSafeForWrite } from '../firebase';
-import { baseCodigoPlano, normalizarCodigoKey } from '../utils/planoAprobacion';
 import {
-  FIRESTORE_AUTO_SYNC_WRITES,
+  buildDeterministicPlanoDocId,
   deleteWorkspaceSubdoc,
+  purgarYResincronizarPlanosFirestore,
   syncAudioCampoToFirestore,
   syncFotoCampoToFirestore,
   syncHitosCollectionToFirestore,
+  syncInterferenciasCollectionToFirestore,
   syncNotaLibroToFirestore,
   syncNotasLibroCollectionToFirestore,
+  syncPlanosCollectionToFirestore,
   syncWorkspaceSettingsFields,
 } from '../utils/firestoreSync';
 import { useUI } from './UIContext';
@@ -60,6 +69,10 @@ export function filtrarInterferenciasRealesCache(lista: any[]): Interferencia[] 
 export interface ObraContextType {
   planos: Plano[];
   setPlanos: React.Dispatch<React.SetStateAction<Plano[]>>;
+  planosConsolidados: Plano[];
+  planosEmitidosDrive: Plano[];
+  evaluacionesPlanosMap: Map<string, EvaluacionAprobacionPlano>;
+  equipamientoLista: EquipamientoAprobadoItem[];
   hitos: Hito[];
   setHitos: React.Dispatch<React.SetStateAction<Hito[]>>;
   saveHitos: (nuevosHitos: Hito[]) => Promise<void>;
@@ -72,14 +85,10 @@ export interface ObraContextType {
     ultimaSincronizacion: string | null;
     archivosAnalizados: number;
     folderId: string;
-    totalEmitidosElenco?: number;
-    totalPendientesElenco?: number;
-    archivosEmitidosDrive?: number;
-    tieneElencoMaestro?: boolean;
-    emitidosPorFrente?: Record<string, number>;
-    pendientesPorFrente?: Record<string, number>;
-    esLecturaCompleta?: boolean;
-    advertencias?: string[];
+    conciliadosTotal?: number;
+    conciliadosPorFrente?: Record<string, number>;
+    apcCerradosResumen?: number;
+    aprobadosObsResumen?: number;
   };
   setElencosMeta: React.Dispatch<
     React.SetStateAction<{
@@ -87,29 +96,21 @@ export interface ObraContextType {
       ultimaSincronizacion: string | null;
       archivosAnalizados: number;
       folderId: string;
-      totalEmitidosElenco?: number;
-      totalPendientesElenco?: number;
-      archivosEmitidosDrive?: number;
-      tieneElencoMaestro?: boolean;
-      emitidosPorFrente?: Record<string, number>;
-      pendientesPorFrente?: Record<string, number>;
-      esLecturaCompleta?: boolean;
-      advertencias?: string[];
+      conciliadosTotal?: number;
+      conciliadosPorFrente?: Record<string, number>;
+      apcCerradosResumen?: number;
+      aprobadosObsResumen?: number;
     }>
   >;
-  aplicarResultadoElencos: (elData: any, options?: { syncCloud?: boolean }) => void;
+  aplicarResultadoElencos: (elData: any) => void;
   sincronizarElencosDrive: (params?: {
     accessToken?: string;
     folderId?: string;
-  }) => Promise<{
-    totalPlanificados: number;
-    totalEmitidos: number;
-    totalPendientes: number;
-    porFrente: Record<string, number>;
-    emitidosPorFrente: Record<string, number>;
-    pendientesPorFrente: Record<string, number>;
+  }) => Promise<{ totalPlanificados: number; porFrente: Record<string, number>; fuente: string }>;
+  limpiarYResincronizarPlanos: () => Promise<{
+    validos: number;
+    eliminados: number;
     fuente: string;
-    advertencias?: string[];
   }>;
   megabytesR2: string;
   setMegabytesR2: React.Dispatch<React.SetStateAction<string>>;
@@ -195,101 +196,34 @@ export interface ObraContextType {
 
 const ObraContext = createContext<ObraContextType | undefined>(undefined);
 
-const ELENCOS_CACHE_VERSION = 6;
-
 export const ObraProvider: React.FC<{ children: ReactNode }> = ({ children }) => {
   const { setConnectionStatus, setIsSyncing } = useUI();
   const { config, cloudSessionRef } = useAuth();
-  const { setHasDriveToken, registrarSyncDrive, driveFolderId } = useDrive();
+  const { setHasDriveToken, registrarSyncDrive } = useDrive();
 
-  const [megabytesR2, setMegabytesR2] = useState<string>('0 MB');
-  const [totalPlanificados, setTotalPlanificados] = useState<number>(() => {
-    try {
-      const saved = localStorage.getItem('cache_elencos_meta_132kv');
-      if (saved) {
-        const parsed = JSON.parse(saved);
-        if (
-          Number(parsed?.parserVersion) === ELENCOS_CACHE_VERSION &&
-          parsed?.elencosMeta?.tieneElencoMaestro !== false &&
-          Number.isFinite(Number(parsed?.totalPlanificados)) &&
-          Number(parsed.totalPlanificados) > 0
-        ) {
-          return Math.round(Number(parsed.totalPlanificados));
-        }
-      }
-    } catch {}
-    return TOTAL_PLANIFICADOS_CONTRATO_GLOBAL;
-  });
-  const [planificadosPorFrente, setPlanificadosPorFrente] = useState<Record<string, number>>(() => {
-    try {
-      const saved = localStorage.getItem('cache_elencos_meta_132kv');
-      if (saved) {
-        const parsed = JSON.parse(saved);
-        if (
-          Number(parsed?.parserVersion) === ELENCOS_CACHE_VERSION &&
-          parsed?.elencosMeta?.tieneElencoMaestro !== false &&
-          parsed?.planificadosPorFrente &&
-          typeof parsed.planificadosPorFrente === 'object'
-        ) {
-          return {
-            ...PLANIFICADOS_POR_FRENTE_CONTRATO,
-            ...(parsed.planificadosPorFrente as Record<string, number>),
-          };
-        }
-      }
-    } catch {}
-    return { ...PLANIFICADOS_POR_FRENTE_CONTRATO };
-  });
+  const [megabytesR2, setMegabytesR2] = useState<string>('156.4 MB');
+  const [totalPlanificados, setTotalPlanificados] = useState<number>(
+    TOTAL_PLANIFICADOS_CONTRATO_GLOBAL
+  );
+  const [planificadosPorFrente, setPlanificadosPorFrente] = useState<Record<string, number>>({});
   const [elencosMeta, setElencosMeta] = useState<{
     fuente: string;
     ultimaSincronizacion: string | null;
     archivosAnalizados: number;
     folderId: string;
-    totalEmitidosElenco?: number;
-    totalPendientesElenco?: number;
-    archivosEmitidosDrive?: number;
-    tieneElencoMaestro?: boolean;
-    emitidosPorFrente?: Record<string, number>;
-    pendientesPorFrente?: Record<string, number>;
-    esLecturaCompleta?: boolean;
-    advertencias?: string[];
-  }>(() => {
-    try {
-      const saved = localStorage.getItem('cache_elencos_meta_132kv');
-      if (saved) {
-        const parsed = JSON.parse(saved);
-        if (
-          Number(parsed?.parserVersion) === ELENCOS_CACHE_VERSION &&
-          parsed?.elencosMeta &&
-          typeof parsed.elencosMeta === 'object' &&
-          parsed.elencosMeta.tieneElencoMaestro !== false
-        ) {
-          return {
-            fuente: String(parsed.elencosMeta.fuente || 'Google Drive Elencos'),
-            ultimaSincronizacion: parsed.elencosMeta.ultimaSincronizacion || null,
-            archivosAnalizados: Number(parsed.elencosMeta.archivosAnalizados || 0),
-            folderId: String(parsed.elencosMeta.folderId || DEFAULT_ELENCOS_FOLDER_ID),
-            totalEmitidosElenco: parsed.elencosMeta.totalEmitidosElenco,
-            totalPendientesElenco: parsed.elencosMeta.totalPendientesElenco,
-            archivosEmitidosDrive: parsed.elencosMeta.archivosEmitidosDrive,
-            tieneElencoMaestro: Boolean(parsed.elencosMeta.tieneElencoMaestro ?? true),
-            emitidosPorFrente: parsed.elencosMeta.emitidosPorFrente,
-            pendientesPorFrente: parsed.elencosMeta.pendientesPorFrente,
-            esLecturaCompleta: parsed.elencosMeta.esLecturaCompleta,
-            advertencias: Array.isArray(parsed.elencosMeta.advertencias)
-              ? parsed.elencosMeta.advertencias
-              : [],
-          };
-        }
-      }
-    } catch {}
-    return {
-      fuente: 'Catálogo de planos cargados',
-      ultimaSincronizacion: null,
-      archivosAnalizados: 0,
-      folderId: DEFAULT_ELENCOS_FOLDER_ID,
-      tieneElencoMaestro: false,
-    };
+    conciliadosTotal?: number;
+    conciliadosPorFrente?: Record<string, number>;
+    apcCerradosResumen?: number;
+    aprobadosObsResumen?: number;
+  }>({
+    fuente: 'Seguimiento de Elencos (Base 543)',
+    ultimaSincronizacion: null,
+    archivosAnalizados: 0,
+    folderId: DEFAULT_ELENCOS_FOLDER_ID,
+    conciliadosTotal: 0,
+    conciliadosPorFrente: { LAT: 0, Leales: 0, 'Villa Quinteros': 0, Bracho: 0 },
+    apcCerradosResumen: 0,
+    aprobadosObsResumen: 0,
   });
 
   const [archivosPendientesNotasLibro, setArchivosPendientesNotasLibro] = useState<number>(0);
@@ -308,44 +242,15 @@ export const ObraProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
 
   const [planos, setPlanos] = useState<Plano[]>(() => {
     try {
-      let cacheEsVigente = false;
-      try {
-        const metaRaw = localStorage.getItem('cache_elencos_meta_132kv');
-        if (metaRaw) {
-          const metaParsed = JSON.parse(metaRaw);
-          cacheEsVigente = Number(metaParsed?.parserVersion) === ELENCOS_CACHE_VERSION;
-        }
-      } catch {}
-
       const saved = localStorage.getItem('cache_planos_132kv');
       if (saved) {
         const parsed = JSON.parse(saved);
-        if (Array.isArray(parsed) && parsed.length > 0) {
-          // Purgar cualquier catálogo contaminado por versiones anteriores (< v6) con filas del Elenco
-          const pareceContaminado =
-            !cacheEsVigente ||
-            parsed.length > 180 ||
-            parsed.some((p: any) => p && p.emitido === false);
-          if (pareceContaminado) {
-            const limpios = parsed.filter(
-              (p: any) =>
-                p &&
-                p.emitido !== false &&
-                Boolean(
-                  p.urlDrive ||
-                    p.urlR2 ||
-                    p.driveModifiedTime ||
-                    p.selloApc ||
-                    p.ordenServicioCodigo
-                )
-            );
-            const resultado = limpios.length > 0 ? limpios : PLANOS_INICIALES_FIJOS;
-            try {
-              localStorage.setItem('cache_planos_132kv', JSON.stringify(resultado));
-            } catch {}
-            return resultado;
+        if (Array.isArray(parsed)) {
+          const reales = parsed.filter((p: Plano) => p && !esPlanoPlaceholderFijo(p));
+          if (reales.length !== parsed.length) {
+            persistLocalStorageJsonAsync('cache_planos_132kv', reales);
           }
-          return parsed;
+          return reales;
         }
       }
     } catch (e) {
@@ -353,10 +258,6 @@ export const ObraProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
     }
     return PLANOS_INICIALES_FIJOS;
   });
-  const planosRef = useRef<Plano[]>(planos);
-  useEffect(() => {
-    planosRef.current = planos;
-  }, [planos]);
 
   const [hitos, setHitos] = useState<Hito[]>(() => {
     try {
@@ -454,7 +355,6 @@ export const ObraProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
       accessToken?: string;
       folderId?: string;
       forzarRelectura?: boolean;
-      isBackground?: boolean;
     }) => {
       const data = await runWithDriveToken(async token => {
         const res = await apiFetch('/api/interferencias/sincronizar-drive', {
@@ -479,14 +379,20 @@ export const ObraProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
           );
         }
         return json;
-      }, params?.accessToken, params?.isBackground);
+      }, params?.accessToken);
 
       const nuevas: Interferencia[] = Array.isArray(data.interferencias) ? data.interferencias : [];
+      const anteriores = [...interferencias];
       setInterferencias(nuevas);
-      try {
-        localStorage.setItem('cache_interferencias_132kv', JSON.stringify(nuevas));
-      } catch {}
+      persistLocalStorageJsonAsync('cache_interferencias_132kv', nuevas);
       registrarSyncDrive('Interferencias y Cruces', `${nuevas.length} cruces sincronizados desde Drive`);
+
+      const sess = cloudSessionRef.current;
+      if (sess) {
+        await syncInterferenciasCollectionToFirestore(sess, nuevas, anteriores).catch(err =>
+          console.warn('[FirestoreSync] Error sincronizando interferencias reales:', err)
+        );
+      }
 
       return {
         carpetaInterferenciasNombre: String(data.carpetaInterferenciasNombre || 'interferencias'),
@@ -496,7 +402,7 @@ export const ObraProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
         erroresCarpetas: Array.isArray(data.erroresCarpetas) ? data.erroresCarpetas : [],
       };
     },
-    [registrarSyncDrive]
+    [interferencias, cloudSessionRef, registrarSyncDrive]
   );
 
   // Sincronización y gestión de Notas de Libro (Libro de Comunicaciones con Actores y Q&A)
@@ -506,7 +412,6 @@ export const ObraProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
       folderId?: string;
       forzarRelectura?: boolean;
       continuarLote?: boolean;
-      isBackground?: boolean;
     }) => {
       const data = await runWithDriveToken(async token => {
         const res = await apiFetch('/api/notas-libro/sincronizar-drive', {
@@ -531,16 +436,22 @@ export const ObraProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
           );
         }
         return json;
-      }, params?.accessToken, params?.isBackground);
+      }, params?.accessToken);
 
+      const anteriores = [...notasLibro];
       const nuevas: NotaLibro[] = Array.isArray(data.notasLibro) ? data.notasLibro : [];
       setNotasLibro(nuevas);
       setArchivosPendientesNotasLibro(Number(data.archivosPendientes || 0));
       setEscaneoTruncadoNotasLibro(Boolean(data.escaneoTruncado));
-      try {
-        localStorage.setItem('cache_notas_libro_132kv', JSON.stringify(nuevas));
-      } catch {}
+      persistLocalStorageJsonAsync('cache_notas_libro_132kv', nuevas);
       registrarSyncDrive('Libro de Comunicaciones', `${nuevas.length} notas indexadas desde Drive`);
+
+      const sess = cloudSessionRef.current;
+      if (sess) {
+        syncNotasLibroCollectionToFirestore(sess, nuevas, anteriores).catch(err =>
+          console.warn('[FirestoreSync] Error sincronizando Notas de Libro:', err)
+        );
+      }
 
       return {
         carpetaRaizNombre: String(data.carpetaRaizNombre || 'Google Drive'),
@@ -556,7 +467,7 @@ export const ObraProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
         erroresArchivos: Array.isArray(data.erroresArchivos) ? data.erroresArchivos : [],
       };
     },
-    [registrarSyncDrive]
+    [notasLibro, cloudSessionRef, registrarSyncDrive]
   );
 
   const subirNotaLibroArchivo = useCallback(
@@ -582,7 +493,7 @@ export const ObraProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
       } catch {}
 
       const sess = cloudSessionRef.current;
-      if (sess && isFirestoreSafeForWrite()) {
+      if (sess) {
         syncNotasLibroCollectionToFirestore(sess, lista, anteriores).catch(() => {});
       }
       return { nota: data.nota as NotaLibro, notasLibro: lista };
@@ -609,7 +520,7 @@ export const ObraProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
       } catch {}
 
       const sess = cloudSessionRef.current;
-      if (sess && isFirestoreSafeForWrite()) {
+      if (sess) {
         syncNotasLibroCollectionToFirestore(sess, lista, anteriores).catch(() => {});
       }
       return { nota: data.nota as NotaLibro, notasLibro: lista };
@@ -653,7 +564,7 @@ export const ObraProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
       } catch {}
 
       const sess = cloudSessionRef.current;
-      if (sess && isFirestoreSafeForWrite()) {
+      if (sess) {
         if (data.nota) {
           await syncNotaLibroToFirestore(sess, data.nota as NotaLibro).catch(() => {});
         } else {
@@ -681,7 +592,7 @@ export const ObraProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
       } catch {}
 
       const sess = cloudSessionRef.current;
-      if (sess && isFirestoreSafeForWrite()) {
+      if (sess) {
         await deleteWorkspaceSubdoc(sess, 'notas_libro', id).catch(() => {});
         await syncNotasLibroCollectionToFirestore(sess, lista, lista).catch(() => {});
       }
@@ -689,345 +600,248 @@ export const ObraProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
     [notasLibro, cloudSessionRef]
   );
 
-  // Lectura directa desde Google Drive al estado de React + localStorage (sin escrituras automáticas a Firestore)
-  const aplicarResultadoElencos = useCallback((elData: any, _options?: { syncCloud?: boolean }) => {
-    if (!elData || elData.exito === false) return;
-    if (
-      Number(elData.parserVersion || 0) > 0 &&
-      Number(elData.parserVersion) !== ELENCOS_CACHE_VERSION
-    ) {
-      return;
-    }
-    const totalEl = Number(elData.totalPlanificados);
-    if (
-      !Number.isFinite(totalEl) ||
-      totalEl <= 0 ||
-      elData.esLecturaCompleta === false ||
-      elData.tieneElencoMaestro === false
-    ) {
-      return;
-    }
-
-    const totalPlanificadosClean = Math.round(totalEl);
-    const totalEmitidosRaw = Number(elData.totalEmitidos);
-    const totalEmitidosClean = Number.isFinite(totalEmitidosRaw)
-      ? Math.max(0, Math.min(totalPlanificadosClean, Math.round(totalEmitidosRaw)))
-      : undefined;
-    const totalPendientesClean =
-      totalEmitidosClean !== undefined
-        ? Math.max(0, totalPlanificadosClean - totalEmitidosClean)
-        : undefined;
-
-    const rawPorFrente =
-      elData.porFrente && typeof elData.porFrente === 'object'
-        ? (elData.porFrente as Record<string, number>)
-        : {};
-    const nextPorFrente: Record<string, number> = { ...PLANIFICADOS_POR_FRENTE_CONTRATO };
-    for (const [k, v] of Object.entries(rawPorFrente)) {
-      const num = Number(v);
-      if (Number.isFinite(num) && num > 0) {
-        nextPorFrente[k] = Math.round(num);
+  // Persist handlers & Elencos
+  const aplicarResultadoElencos = useCallback(
+    (elData: any) => {
+      if (!elData) return;
+      if (Number.isFinite(Number(elData.totalPlanificados)) && Number(elData.totalPlanificados) > 0) {
+        setTotalPlanificados(Math.round(Number(elData.totalPlanificados)));
       }
-    }
-
-    const nextMeta = {
-      fuente: String(elData.fuente || 'Google Drive Elencos'),
-      ultimaSincronizacion: elData.ultimaSincronizacion || new Date().toISOString(),
-      archivosAnalizados: Array.isArray(elData.archivosAnalizados)
-        ? elData.archivosAnalizados.length
-        : 0,
-      folderId: String(elData.folderId || DEFAULT_ELENCOS_FOLDER_ID),
-      totalEmitidosElenco: totalEmitidosClean,
-      totalPendientesElenco: totalPendientesClean,
-      archivosEmitidosDrive: Number(elData.archivosEmitidosDrive || 0),
-      tieneElencoMaestro: Boolean(elData.tieneElencoMaestro ?? true),
-      emitidosPorFrente:
-        elData.emitidosPorFrente && typeof elData.emitidosPorFrente === 'object'
-          ? (elData.emitidosPorFrente as Record<string, number>)
-          : undefined,
-      pendientesPorFrente:
-        elData.pendientesPorFrente && typeof elData.pendientesPorFrente === 'object'
-          ? (elData.pendientesPorFrente as Record<string, number>)
-          : undefined,
-      esLecturaCompleta: Boolean(elData.esLecturaCompleta ?? true),
-      advertencias: Array.isArray(elData.advertencias) ? (elData.advertencias as string[]) : [],
-    };
-
-    setTotalPlanificados(totalPlanificadosClean);
-    setPlanificadosPorFrente(nextPorFrente);
-    setElencosMeta(nextMeta);
-
-    try {
-      localStorage.setItem(
-        'cache_elencos_meta_132kv',
-        JSON.stringify({
-          parserVersion: ELENCOS_CACHE_VERSION,
-          totalPlanificados: totalPlanificadosClean,
-          planificadosPorFrente: nextPorFrente,
-          elencosMeta: nextMeta,
-        })
-      );
-    } catch {}
-
-    const detallesFuente = Array.isArray(elData.planosEmitidosDrive)
-      ? elData.planosEmitidosDrive
-      : Array.isArray(elData.detallesPlanos)
-        ? elData.detallesPlanos
-        : [];
-    // Nunca mezclar filas sin emisión real del Elenco dentro de `planos`:
-    // solo aceptar archivos reales de planos emitidos detectados en Drive/OS.
-    const detalles = detallesFuente.filter(
-      (d: any) =>
-        d &&
-        d.emitido === true &&
-        Boolean(d.urlDrive || d.driveModifiedTime || d.selloApc || d.ordenServicioCodigo)
-    );
-
-    if (detalles.length > 0) {
-      const prevPlanos = planosRef.current;
-      const prevByBaseKey = new Map<string, Plano>();
-      for (const p of prevPlanos) {
-        const key = baseCodigoPlano(p.codigo || '').replace(/[^A-Z0-9]/g, '');
-        if (key && !prevByBaseKey.has(key)) {
-          prevByBaseKey.set(key, p);
-        }
+      if (elData.porFrente && typeof elData.porFrente === 'object') {
+        setPlanificadosPorFrente(elData.porFrente);
       }
+      setElencosMeta({
+        fuente: String(elData.fuente || 'Google Drive Elencos'),
+        ultimaSincronizacion: elData.ultimaSincronizacion || new Date().toISOString(),
+        archivosAnalizados: Array.isArray(elData.archivosAnalizados)
+          ? elData.archivosAnalizados.length
+          : 0,
+        folderId: String(elData.folderId || DEFAULT_ELENCOS_FOLDER_ID),
+        conciliadosTotal: Number.isFinite(Number(elData.conciliadosTotal))
+          ? Math.round(Number(elData.conciliadosTotal))
+          : 0,
+        conciliadosPorFrente:
+          elData.conciliadosPorFrente && typeof elData.conciliadosPorFrente === 'object'
+            ? elData.conciliadosPorFrente
+            : undefined,
+        apcCerradosResumen: Number.isFinite(Number(elData.apcCerradosResumen))
+          ? Math.round(Number(elData.apcCerradosResumen))
+          : 0,
+        aprobadosObsResumen: Number.isFinite(Number(elData.aprobadosObsResumen))
+          ? Math.round(Number(elData.aprobadosObsResumen))
+          : 0,
+      });
 
+      const detalles = Array.isArray(elData.detallesPlanos) ? elData.detallesPlanos : [];
       const mapDetalles = new Map<string, any>();
-      const detallesNormalizados: Plano[] = [];
-
       for (const d of detalles) {
-        const codRaw = String(d?.codigo || '').trim();
-        if (!codRaw) continue;
-        const base = baseCodigoPlano(codRaw);
-        const key = base.replace(/[^A-Z0-9]/g, '');
-        if (!key || mapDetalles.has(key)) continue;
-        mapDetalles.set(key, d);
-
-        const prev = prevByBaseKey.get(key);
-        const selloApc =
-          typeof d.selloApc === 'boolean' ? d.selloApc : Boolean(prev?.selloApc);
-        const estado =
-          (d.estado && !/pendiente|sin emitir|no emitido/i.test(String(d.estado))
-            ? d.estado
-            : null) ||
-          prev?.estado ||
-          'En Revisión';
-
-        detallesNormalizados.push({
-          codigo: normalizarCodigoKey(base || codRaw),
-          descripcion: d.descripcion || prev?.descripcion || '',
-          disciplina: d.disciplina || prev?.disciplina || 'Ingeniería',
-          revision: d.revision || prev?.revision || 'EO',
-          proyecto: d.proyecto || prev?.proyecto || 'Sin asignar',
-          estado,
-          selloApc,
-          emitido: true,
-          ...(d.urlDrive || prev?.urlDrive ? { urlDrive: d.urlDrive || prev?.urlDrive } : {}),
-          ...(prev?.urlR2 ? { urlR2: prev.urlR2 } : {}),
-          ...(d.ordenServicioCodigo || prev?.ordenServicioCodigo
-            ? { ordenServicioCodigo: d.ordenServicioCodigo || prev?.ordenServicioCodigo }
-            : {}),
-          ...(d.observacionesAprobacion || prev?.observacionesAprobacion
-            ? {
-                observacionesAprobacion:
-                  d.observacionesAprobacion || prev?.observacionesAprobacion,
-              }
-            : {}),
-          ...(d.fecha || prev?.fecha || d.driveModifiedTime || prev?.driveModifiedTime
-            ? {
-                fecha:
-                  d.fecha ||
-                  prev?.fecha ||
-                  (d.driveModifiedTime || prev?.driveModifiedTime || '').slice(0, 10),
-              }
-            : {}),
-          ...(d.driveModifiedTime || prev?.driveModifiedTime
-            ? { driveModifiedTime: d.driveModifiedTime || prev?.driveModifiedTime }
-            : {}),
-        });
+        const cod = String(d?.codigo || '').trim().toUpperCase();
+        if (!cod) continue;
+        const tieneDriveOEstado =
+          d.conciliadoDrive === true ||
+          Boolean(d.urlDrive && String(d.urlDrive).trim()) ||
+          Boolean(d.estado) ||
+          Boolean(d.ordenServicioCodigo);
+        if (!tieneDriveOEstado) continue;
+        mapDetalles.set(cod.replace(/[^A-Z0-9]/g, ''), d);
       }
 
-      if (detallesNormalizados.length > 0) {
-        let nextPlanos: Plano[];
-        if (detallesNormalizados.length >= 20) {
-          // Catálogo de archivos realmente emitidos detectados en Drive
-          nextPlanos = detallesNormalizados;
-        } else {
-          const seenKeys = new Set<string>();
-          nextPlanos = prevPlanos
-            .filter(p => p.emitido !== false)
-            .map(p => {
-              const key = baseCodigoPlano(p.codigo || '').replace(/[^A-Z0-9]/g, '');
-              seenKeys.add(key);
-              const detMatch = detallesNormalizados.find(
-                item => baseCodigoPlano(item.codigo).replace(/[^A-Z0-9]/g, '') === key
-              );
-              return detMatch ? { ...p, ...detMatch } : p;
-            });
-          for (const item of detallesNormalizados) {
-            const key = baseCodigoPlano(item.codigo).replace(/[^A-Z0-9]/g, '');
-            if (!seenKeys.has(key)) {
-              seenKeys.add(key);
-              nextPlanos.push(item);
+      setPlanos(prev => {
+        const prevReales = prev.filter(p => p && !esPlanoPlaceholderFijo(p));
+        let huboCambios = prevReales.length !== prev.length;
+
+        if (mapDetalles.size === 0) {
+          if (!huboCambios) return prev;
+          persistLocalStorageJsonAsync('cache_planos_132kv', prevReales);
+          return prevReales;
+        }
+
+        const dedupedById = new Map<string, Plano>();
+        const seenKeys = new Set<string>();
+
+        for (const p of prevReales) {
+          const key = String(p.codigo || '').trim().toUpperCase().replace(/[^A-Z0-9]/g, '');
+          seenKeys.add(key);
+          const det = mapDetalles.get(key);
+          if (!det) {
+            const frenteId = resolveFrenteIdFromPlano(p);
+            const detId = buildDeterministicPlanoDocId(p, frenteId);
+            if (!dedupedById.has(detId)) {
+              dedupedById.set(detId, { ...p, frenteId });
+            } else {
+              huboCambios = true;
             }
+            continue;
           }
-        }
 
-        setPlanos(nextPlanos);
-        try {
-          localStorage.setItem('cache_planos_132kv', JSON.stringify(nextPlanos));
-        } catch {}
-      }
-    }
-  }, []);
-
-  const sincronizarElencosDrive = useCallback(
-    async (params?: { accessToken?: string; folderId?: string; isBackground?: boolean }) => {
-      const data = await runWithDriveToken(async token => {
-        setHasDriveToken(true);
-        const res = await apiFetch('/api/elencos/sincronizar-drive', {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            Authorization: `Bearer ${token}`,
-          },
-          body: JSON.stringify({
-            folderId: params?.folderId || DEFAULT_ELENCOS_FOLDER_ID,
-            rootFolderId: driveFolderId || DEFAULT_DRIVE_ROOT_FOLDER_ID,
-            forzarRelectura: true,
-          }),
-        });
-        const json = await readJsonResponse(
-          res,
-          'Error sincronizando carpeta de Elencos en Drive'
-        );
-        if (!res.ok || !json?.exito) {
-          throw new Error(json?.error || `Error leyendo carpeta de Elencos (HTTP ${res.status})`);
-        }
-        if (
-          !Number.isFinite(Number(json.totalPlanificados)) ||
-          Number(json.totalPlanificados) <= 0 ||
-          json.esLecturaCompleta === false ||
-          json.tieneElencoMaestro === false
-        ) {
-          throw new Error(
-            'La lectura de Google Drive no devolvió una planilla maestra de Elencos válida. No se sobreescribieron los datos.'
+          const nextEstado = det.estado || p.estado;
+          const nextSelloApc = /observ/i.test(String(nextEstado || ''))
+            ? false
+            : typeof det.selloApc === 'boolean'
+              ? det.selloApc
+              : p.selloApc;
+          const nextUrlDrive = det.urlDrive || p.urlDrive;
+          const nextConciliado = Boolean(
+            det.conciliadoDrive === true ||
+              p.conciliadoDrive === true ||
+              (nextUrlDrive && String(nextUrlDrive).trim()) ||
+              (p.urlR2 && p.urlR2.trim())
           );
-        }
-        return json;
-      }, params?.accessToken, params?.isBackground);
+          const nextOs = det.ordenServicioCodigo || p.ordenServicioCodigo;
+          const nextObs = det.observacionesAprobacion || p.observacionesAprobacion;
+          const nextRev = det.revision || p.revision;
+          const nextDesc = det.descripcion || p.descripcion;
+          const nextDisc = det.disciplina || p.disciplina;
+          const nextFecha = det.fecha || p.fecha;
+          const nextProyecto = det.proyecto || p.proyecto;
+          const nextFrenteId =
+            det.frenteId ||
+            resolveFrenteIdFromPlano({ codigo: p.codigo, proyecto: nextProyecto, frenteId: p.frenteId });
 
-      aplicarResultadoElencos(data, { syncCloud: false });
-      const totalDetectados = Number(data.totalPlanificados || 0);
-      const totalEmitidos = Number(data.totalEmitidos ?? 0);
-      const totalPendientes = Math.max(0, totalDetectados - totalEmitidos);
-      registrarSyncDrive(
-        'Elencos Oficiales',
-        `${totalEmitidos}/${totalDetectados} emitidos (${totalPendientes} pendientes)`
-      );
-      setConnectionStatus('Drive Directo ✓');
-      return {
-        totalPlanificados: totalDetectados,
-        totalEmitidos,
-        totalPendientes,
-        porFrente: (data.porFrente || {}) as Record<string, number>,
-        emitidosPorFrente: (data.emitidosPorFrente || {}) as Record<string, number>,
-        pendientesPorFrente: (data.pendientesPorFrente || {}) as Record<string, number>,
-        fuente: String(data.fuente || 'Google Drive Elencos'),
-        advertencias: Array.isArray(data.advertencias) ? (data.advertencias as string[]) : [],
-      };
+          if (
+            nextEstado !== p.estado ||
+            nextSelloApc !== p.selloApc ||
+            nextConciliado !== Boolean(p.conciliadoDrive) ||
+            nextUrlDrive !== p.urlDrive ||
+            nextOs !== p.ordenServicioCodigo ||
+            nextObs !== p.observacionesAprobacion ||
+            nextRev !== p.revision ||
+            nextFrenteId !== p.frenteId
+          ) {
+            huboCambios = true;
+          }
+
+          const updatedPlano: Plano = {
+            ...p,
+            descripcion: nextDesc,
+            disciplina: nextDisc,
+            revision: nextRev,
+            proyecto: nextProyecto,
+            frenteId: nextFrenteId,
+            estado: nextEstado,
+            selloApc: nextSelloApc,
+            conciliadoDrive: nextConciliado,
+            ...(nextUrlDrive ? { urlDrive: nextUrlDrive } : {}),
+            ...(nextOs ? { ordenServicioCodigo: nextOs } : {}),
+            ...(nextObs ? { observacionesAprobacion: nextObs } : {}),
+            ...(nextFecha ? { fecha: nextFecha } : {}),
+          };
+          const detId = buildDeterministicPlanoDocId(updatedPlano, nextFrenteId);
+          dedupedById.set(detId, updatedPlano);
+        }
+
+        for (const [key, det] of mapDetalles.entries()) {
+          if (seenKeys.has(key)) continue;
+          const isConc = Boolean(
+            det.conciliadoDrive === true || (det.urlDrive && String(det.urlDrive).trim())
+          );
+          if (!isConc && !det.estado && !det.ordenServicioCodigo) continue;
+          huboCambios = true;
+          const proyecto = det.proyecto || 'LAT El Bracho - Villa Quinteros';
+          const frenteId =
+            det.frenteId ||
+            resolveFrenteIdFromPlano({ codigo: det.codigo, proyecto });
+          const estado = det.estado || (det.selloApc ? 'Aprobado' : 'En Revisión');
+          const nuevoPlano: Plano = {
+            codigo: det.codigo,
+            descripcion: det.descripcion || `Documento técnico ${det.codigo}`,
+            disciplina: det.disciplina || 'Ingeniería',
+            revision: det.revision || 'EO',
+            proyecto,
+            frenteId,
+            estado,
+            selloApc: Boolean(det.selloApc) && !/observ/i.test(String(estado)),
+            conciliadoDrive: isConc,
+            ...(det.urlDrive ? { urlDrive: det.urlDrive } : {}),
+            ...(det.ordenServicioCodigo ? { ordenServicioCodigo: det.ordenServicioCodigo } : {}),
+            ...(det.observacionesAprobacion
+              ? { observacionesAprobacion: det.observacionesAprobacion }
+              : {}),
+            ...(det.fecha ? { fecha: det.fecha } : {}),
+          };
+          const detId = buildDeterministicPlanoDocId(nuevoPlano, frenteId);
+          dedupedById.set(detId, nuevoPlano);
+        }
+
+        const merged = Array.from(dedupedById.values());
+        if (!huboCambios && merged.length === prev.length) return prev;
+        persistLocalStorageJsonAsync('cache_planos_132kv', merged);
+        const sess = cloudSessionRef.current;
+        if (sess) {
+          scheduleIdleTask(() => {
+            syncPlanosCollectionToFirestore(sess, merged, { purgeOrphans: true }).catch(() => {});
+          });
+        }
+        return merged;
+      });
     },
-    [
-      aplicarResultadoElencos,
-      registrarSyncDrive,
-      setHasDriveToken,
-      setConnectionStatus,
-      driveFolderId,
-    ]
+    [cloudSessionRef]
   );
 
-  // Arranque inmediato en Modo Directo desde Google Drive (sin esperar a Firestore)
-  const autoDriveBootTokenRef = useRef<string>('');
-  const sincronizarElencosDriveRef = useRef(sincronizarElencosDrive);
-  sincronizarElencosDriveRef.current = sincronizarElencosDrive;
-  const sincronizarInterferenciasDriveRef = useRef(sincronizarInterferenciasDrive);
-  sincronizarInterferenciasDriveRef.current = sincronizarInterferenciasDrive;
-  const interferenciasCountRef = useRef<number>(interferencias.length);
-  interferenciasCountRef.current = interferencias.length;
+  // Auto-sincronizar Elencos desde la carpeta oficial de Drive en cuanto exista un token de Drive activo
+  const autoSyncedElencoSessionRef = useRef(false);
 
-  useEffect(() => {
-    let cancelado = false;
-    (async () => {
+  const sincronizarElencosDrive = useCallback(
+    async (params?: { accessToken?: string; folderId?: string }) => {
+      autoSyncedElencoSessionRef.current = true;
       try {
-        const [resEl, resInt, resNl] = await Promise.all([
-          apiFetch('/api/elencos'),
-          apiFetch('/api/interferencias'),
-          apiFetch('/api/notas-libro'),
-        ]);
-        if (cancelado) return;
-        if (resEl.ok) {
-          const elData = await tryReadJsonResponse(resEl);
-          if (elData?.exito) {
-            aplicarResultadoElencos(elData);
-            setConnectionStatus('Drive Directo ✓');
+        const data = await runWithDriveToken(async token => {
+          setHasDriveToken(true);
+          const res = await apiFetch('/api/elencos/sincronizar-drive', {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              Authorization: `Bearer ${token}`,
+            },
+            body: JSON.stringify({
+              folderId: params?.folderId || DEFAULT_ELENCOS_FOLDER_ID,
+            }),
+          });
+          const json = await readJsonResponse(
+            res,
+            'Error sincronizando carpeta de Elencos en Drive'
+          );
+          if (!res.ok || !json?.exito) {
+            throw new Error(json?.error || `Error leyendo carpeta de Elencos (HTTP ${res.status})`);
           }
+          return json;
+        }, params?.accessToken);
+
+        aplicarResultadoElencos(data);
+        registrarSyncDrive(
+          'Elencos Oficiales',
+          `${Number(data.totalPlanificados || TOTAL_PLANIFICADOS_CONTRATO_GLOBAL)} planos planificados`
+        );
+        return {
+          totalPlanificados: Number(data.totalPlanificados || TOTAL_PLANIFICADOS_CONTRATO_GLOBAL),
+          porFrente: (data.porFrente || {}) as Record<string, number>,
+          fuente: String(data.fuente || 'Google Drive Elencos'),
+        };
+      } catch (err) {
+        if (!getGoogleDriveAccessToken()) {
+          autoSyncedElencoSessionRef.current = false;
         }
-        if (resInt.ok && !cancelado) {
-          const intData = await tryReadJsonResponse(resInt);
-          if (Array.isArray(intData?.interferencias) && intData.interferencias.length > 0) {
-            setInterferencias(intData.interferencias);
-            try {
-              localStorage.setItem(
-                'cache_interferencias_132kv',
-                JSON.stringify(intData.interferencias)
-              );
-            } catch {}
-          }
-        }
-        if (resNl.ok && !cancelado) {
-          const nlData = await tryReadJsonResponse(resNl);
-          if (Array.isArray(nlData?.notasLibro) && nlData.notasLibro.length > 0) {
-            setNotasLibro(nlData.notasLibro);
-            try {
-              localStorage.setItem('cache_notas_libro_132kv', JSON.stringify(nlData.notasLibro));
-            } catch {}
-          }
-        }
-      } catch {}
-    })();
-    return () => {
-      cancelado = true;
-    };
-  }, [aplicarResultadoElencos, setConnectionStatus]);
+        throw err;
+      }
+    },
+    [aplicarResultadoElencos, registrarSyncDrive, setHasDriveToken]
+  );
 
   useEffect(() => {
-    const dispararLecturaDirectaDrive = (token: string | null) => {
-      setHasDriveToken(Boolean(token));
-      if (!token) return;
-      const sig = token.slice(-16);
-      if (autoDriveBootTokenRef.current === sig) return;
-      autoDriveBootTokenRef.current = sig;
-
-      void sincronizarElencosDriveRef.current({ accessToken: token, isBackground: true }).catch(err => {
-        if (esErrorPermisoOAuthDrive(err) || (err as any)?.code === 'auth/drive-needs-reauth') {
-          setDriveNeedsReauth(true);
-        } else {
-          console.warn('[DirectDrive] Lectura automática de elencos diferida:', err);
+    const tokenInicial = getGoogleDriveAccessToken();
+    if (tokenInicial && !autoSyncedElencoSessionRef.current) {
+      void sincronizarElencosDrive({ accessToken: tokenInicial }).catch(() => {});
+    }
+    return subscribeDriveToken(token => {
+      if (token) {
+        if (!autoSyncedElencoSessionRef.current) {
+          void sincronizarElencosDrive({ accessToken: token }).catch(() => {});
         }
-      });
-      if (interferenciasCountRef.current === 0) {
-        void sincronizarInterferenciasDriveRef.current({ accessToken: token, isBackground: true }).catch(err => {
-          if (esErrorPermisoOAuthDrive(err) || (err as any)?.code === 'auth/drive-needs-reauth') {
-            setDriveNeedsReauth(true);
-          }
-        });
+      } else {
+        autoSyncedElencoSessionRef.current = false;
       }
-    };
-
-    dispararLecturaDirectaDrive(getGoogleDriveAccessToken());
-    return subscribeDriveToken(dispararLecturaDirectaDrive);
-  }, [setHasDriveToken]);
+    });
+  }, [sincronizarElencosDrive]);
 
   const notasTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const setNotasCampo = useCallback(
@@ -1036,12 +850,10 @@ export const ObraProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
       localStorage.setItem('notas_obra_132kv', txt);
 
       const sess = cloudSessionRef.current;
-      if (sess && isFirestoreSafeForWrite()) {
+      if (sess) {
         if (notasTimerRef.current) clearTimeout(notasTimerRef.current);
         notasTimerRef.current = setTimeout(() => {
-          if (isFirestoreSafeForWrite()) {
-            syncWorkspaceSettingsFields(sess, { notasCampo: txt }).catch(() => {});
-          }
+          syncWorkspaceSettingsFields(sess, { notasCampo: txt }).catch(() => {});
         }, 800);
       }
     },
@@ -1052,7 +864,7 @@ export const ObraProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
     (inf: string) => {
       setUltimoInformeState(inf);
       const sess = cloudSessionRef.current;
-      if (sess && isFirestoreSafeForWrite()) {
+      if (sess) {
         syncWorkspaceSettingsFields(sess, { ultimoInforme: inf }).catch(() => {});
       }
     },
@@ -1071,7 +883,7 @@ export const ObraProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
         return updated;
       });
       const sess = cloudSessionRef.current;
-      if (sess && isFirestoreSafeForWrite()) {
+      if (sess) {
         syncFotoCampoToFirestore(sess, f).catch(() => {});
       }
     },
@@ -1095,7 +907,7 @@ export const ObraProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
         return updated;
       });
       const sess = cloudSessionRef.current;
-      if (sess && fotoActualizada && isFirestoreSafeForWrite()) {
+      if (sess && fotoActualizada) {
         syncFotoCampoToFirestore(sess, fotoActualizada).catch(() => {});
       }
     },
@@ -1110,7 +922,7 @@ export const ObraProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
         return updated;
       });
       const sess = cloudSessionRef.current;
-      if (sess && isFirestoreSafeForWrite()) {
+      if (sess) {
         deleteWorkspaceSubdoc(sess, 'fotos_campo', id).catch(() => {});
       }
     },
@@ -1129,7 +941,7 @@ export const ObraProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
         return updated;
       });
       const sess = cloudSessionRef.current;
-      if (sess && isFirestoreSafeForWrite()) {
+      if (sess) {
         syncAudioCampoToFirestore(sess, a).catch(() => {});
       }
     },
@@ -1153,7 +965,7 @@ export const ObraProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
         return updated;
       });
       const sess = cloudSessionRef.current;
-      if (sess && audioActualizado && isFirestoreSafeForWrite()) {
+      if (sess && audioActualizado) {
         syncAudioCampoToFirestore(sess, audioActualizado).catch(() => {});
       }
     },
@@ -1168,7 +980,7 @@ export const ObraProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
         return updated;
       });
       const sess = cloudSessionRef.current;
-      if (sess && isFirestoreSafeForWrite()) {
+      if (sess) {
         deleteWorkspaceSubdoc(sess, 'audios_campo', id).catch(() => {});
       }
     },
@@ -1182,7 +994,7 @@ export const ObraProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
       localStorage.setItem('cache_hitos_obra_132kv', JSON.stringify(nuevosHitos));
 
       const sess = cloudSessionRef.current;
-      if (sess && isFirestoreSafeForWrite()) {
+      if (sess) {
         syncHitosCollectionToFirestore(sess, nuevosHitos, anteriores).catch(err =>
           console.warn('[FirestoreSync] Error sincronizando hitos:', err)
         );
@@ -1229,15 +1041,36 @@ export const ObraProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
           redirect: 'follow',
         });
         const data = await readJsonResponse(res, 'Error leyendo Google Sheets');
-        if (data && data.planos && Array.isArray(data.planos) && data.planos.length > 0) {
-          setPlanos(data.planos);
-          localStorage.setItem('cache_planos_132kv', JSON.stringify(data.planos));
+        if (data && data.planos && Array.isArray(data.planos)) {
+          const planosFiltrados: Plano[] = data.planos
+            .filter((p: Plano) => p && !esPlanoPlaceholderFijo(p))
+            .map((p: Plano) => ({
+              ...p,
+              frenteId: resolveFrenteIdFromPlano(p),
+              conciliadoDrive: Boolean(
+                p.conciliadoDrive === true ||
+                  (p.urlDrive && p.urlDrive.trim()) ||
+                  (p.urlR2 && p.urlR2.trim())
+              ),
+            }));
+          setPlanos(planosFiltrados);
+          persistLocalStorageJsonAsync('cache_planos_132kv', planosFiltrados);
+          if (sess) {
+            scheduleIdleTask(() => {
+              syncPlanosCollectionToFirestore(sess, planosFiltrados, { purgeOrphans: true }).catch(() => {});
+            });
+          }
           if (Array.isArray(data.hitos) && data.hitos.length > 0) {
             setHitos(data.hitos);
-            localStorage.setItem('cache_hitos_obra_132kv', JSON.stringify(data.hitos));
+            persistLocalStorageJsonAsync('cache_hitos_obra_132kv', data.hitos);
+            if (sess) {
+              syncHitosCollectionToFirestore(sess, data.hitos, hitos).catch(() => {});
+            }
           }
           if (data.megabytesR2) {
-            setMegabytesR2(`${data.megabytesR2} MB`);
+            const mb = `${data.megabytesR2} MB`;
+            setMegabytesR2(mb);
+            if (sess) syncWorkspaceSettingsFields(sess, { megabytesR2: mb }).catch(() => {});
           }
           if (Number.isFinite(Number(data.totalPlanificados)) && Number(data.totalPlanificados) > 0) {
             setTotalPlanificados(Math.round(Number(data.totalPlanificados)));
@@ -1249,12 +1082,12 @@ export const ObraProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
           if (driveToken) {
             void sincronizarElencosDrive({ accessToken: driveToken }).catch(() => {});
           }
-          setConnectionStatus('Drive Directo ✓');
+          setConnectionStatus(sess ? 'Nube + Sheets ✓' : 'Sheets Conectado');
           setIsSyncing(false);
           return;
         }
       } catch (err) {
-        console.warn('Fetch to Sheets failed, trying Drive/R2...', err);
+        console.warn('Fetch to Sheets failed, trying R2...', err);
       }
     }
 
@@ -1281,53 +1114,45 @@ export const ObraProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
     const urlR2 = `https://${accountId}.r2.cloudflarestorage.com/${bucketName}/_indice_maestro_obra.json`;
 
     try {
-      const resR2 = await fetch(urlR2, { signal: AbortSignal.timeout(12000) });
+      const resR2 = await fetch(urlR2);
       const dataR2 = await readJsonResponse(resR2, 'Error leyendo respaldo R2');
-      if (dataR2) {
-        // Solo enriquecer urlR2 sobre los planos ya cargados; nunca reemplazar el catálogo con nombres de carpetas R2
-        if (Array.isArray(dataR2.carpetas) && dataR2.carpetas.length > 0) {
-          const mapaR2 = new Map<string, string>();
-          for (const c of dataR2.carpetas as Array<{ ruta?: string; nombre?: string }>) {
-            const ruta = String(c?.ruta || '').trim();
-            if (!ruta) continue;
-            const partes = ruta.split('/');
-            const nombreDoc = String(partes[partes.length - 1] || c?.nombre || '').trim();
-            const key = nombreDoc.replace(/\.[^/.]+$/, '').toUpperCase().replace(/[^A-Z0-9]/g, '');
-            if (key) {
-              mapaR2.set(
-                key,
-                `https://${accountId}.r2.cloudflarestorage.com/${bucketName}/${encodeURI(ruta)}`
-              );
-            }
+      if (dataR2 && (dataR2.carpetas || dataR2.planos)) {
+        const planosExtraidos: Plano[] = (dataR2.carpetas || []).map(
+          (c: { ruta?: string; nombre: string }) => {
+            const partes = (c.ruta || '').split('/');
+            const nombreDoc = partes[partes.length - 1] || c.nombre;
+            const frenteId = resolveFrenteIdFromPlano({ codigo: nombreDoc, proyecto: 'General' });
+            return {
+              codigo: nombreDoc,
+              descripcion: nombreDoc,
+              disciplina: 'General',
+              revision: 'EO',
+              proyecto: 'General',
+              frenteId,
+              estado: 'Abierto',
+              selloApc: false,
+              conciliadoDrive: true,
+              urlDrive: '',
+              urlR2: `https://${accountId}.r2.cloudflarestorage.com/${bucketName}/${encodeURI(c.ruta || '')}`,
+            };
           }
-          if (mapaR2.size > 0) {
-            setPlanos(prev => {
-              let huboCambios = false;
-              const next = prev.map(p => {
-                const key = String(p.codigo || '').toUpperCase().replace(/[^A-Z0-9]/g, '');
-                const r2Url = mapaR2.get(key);
-                if (r2Url && r2Url !== p.urlR2) {
-                  huboCambios = true;
-                  return { ...p, urlR2: r2Url };
-                }
-                return p;
-              });
-              if (!huboCambios) return prev;
-              try {
-                localStorage.setItem('cache_planos_132kv', JSON.stringify(next));
-              } catch {}
-              return next;
+        );
+
+        if (planosExtraidos.length > 0) {
+          setPlanos(planosExtraidos);
+          persistLocalStorageJsonAsync('cache_planos_132kv', planosExtraidos);
+          if (sess) {
+            scheduleIdleTask(() => {
+              syncPlanosCollectionToFirestore(sess, planosExtraidos, { purgeOrphans: true }).catch(() => {});
             });
           }
         }
         if (dataR2.megabytes_transferidos) {
           const mb = `${dataR2.megabytes_transferidos} MB`;
           setMegabytesR2(mb);
-          if (FIRESTORE_AUTO_SYNC_WRITES && sess && isFirestoreSafeForWrite()) {
-            syncWorkspaceSettingsFields(sess, { megabytesR2: mb }).catch(() => {});
-          }
+          if (sess) syncWorkspaceSettingsFields(sess, { megabytesR2: mb }).catch(() => {});
         }
-        setConnectionStatus('Drive Directo ✓');
+        setConnectionStatus(sess ? 'Nube Sync ✓' : 'Respaldo R2 Activo');
         setIsSyncing(false);
         return;
       }
@@ -1335,7 +1160,7 @@ export const ObraProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
       console.warn('R2 backup check:', errR2);
     }
 
-    setConnectionStatus('Drive Directo ✓');
+    setConnectionStatus(sess ? 'Nube Sync ✓' : 'Respaldo R2 Activo');
     setIsSyncing(false);
   }, [
     config.apiUrl,
@@ -1349,10 +1174,193 @@ export const ObraProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
     aplicarResultadoElencos,
   ]);
 
-  const value = useMemo<ObraContextType>(
+  const limpiarYResincronizarPlanos = useCallback(async () => {
+    setIsSyncing(true);
+    let fuenteUsada = elencosMeta.fuente || 'Catálogo local';
+    let elData: any = null;
+
+    const activeDriveToken = getGoogleDriveAccessToken();
+    if (activeDriveToken) {
+      try {
+        const res = await apiFetch('/api/elencos/sincronizar-drive', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${activeDriveToken}`,
+          },
+          body: JSON.stringify({
+            folderId: elencosMeta.folderId || DEFAULT_ELENCOS_FOLDER_ID,
+          }),
+        });
+        const json = await tryReadJsonResponse(res);
+        if (res.ok && json?.exito) {
+          elData = json;
+          fuenteUsada = String(json.fuente || 'Google Drive Elencos');
+        }
+      } catch {}
+    }
+
+    if (!elData) {
+      try {
+        const resEl = await apiFetch('/api/elencos');
+        const jsonEl = await tryReadJsonResponse(resEl);
+        if (
+          resEl.ok &&
+          jsonEl?.exito &&
+          Array.isArray(jsonEl.detallesPlanos) &&
+          jsonEl.detallesPlanos.length > 0
+        ) {
+          elData = jsonEl;
+          fuenteUsada = String(jsonEl.fuente || fuenteUsada);
+        }
+      } catch {}
+    }
+
+    const prevR2ById = new Map<string, string>();
+    for (const p of planos) {
+      if (p.urlR2) {
+        prevR2ById.set(buildDeterministicPlanoDocId(p), p.urlR2);
+      }
+    }
+
+    const sourceList: Plano[] =
+      elData && Array.isArray(elData.detallesPlanos) && elData.detallesPlanos.length > 0
+        ? elData.detallesPlanos
+            .filter(
+              (det: any) =>
+                det &&
+                String(det.codigo || '').trim() &&
+                (det.conciliadoDrive === true ||
+                  Boolean(det.urlDrive && String(det.urlDrive).trim()) ||
+                  Boolean(det.estado) ||
+                  Boolean(det.ordenServicioCodigo))
+            )
+            .map((det: any) => {
+              const proyecto = det.proyecto || 'LAT El Bracho - Villa Quinteros';
+              const frenteId =
+                det.frenteId ||
+                resolveFrenteIdFromPlano({ codigo: String(det.codigo || ''), proyecto });
+              const estado = det.estado || (det.selloApc ? 'Aprobado' : 'En Revisión');
+              return {
+                codigo: String(det.codigo || '').trim(),
+                descripcion: det.descripcion || `Documento técnico ${det.codigo}`,
+                disciplina: det.disciplina || 'Ingeniería',
+                revision: det.revision || 'EO',
+                proyecto,
+                frenteId,
+                estado,
+                selloApc: Boolean(det.selloApc) && !/observ/i.test(String(estado)),
+                conciliadoDrive: Boolean(
+                  det.conciliadoDrive === true || (det.urlDrive && String(det.urlDrive).trim())
+                ),
+                ...(det.urlDrive ? { urlDrive: det.urlDrive } : {}),
+                ...(det.ordenServicioCodigo ? { ordenServicioCodigo: det.ordenServicioCodigo } : {}),
+                ...(det.observacionesAprobacion
+                  ? { observacionesAprobacion: det.observacionesAprobacion }
+                  : {}),
+                ...(det.fecha ? { fecha: det.fecha } : {}),
+              } as Plano;
+            })
+        : planos;
+
+    const validMap = new Map<string, Plano>();
+    for (const p of sourceList) {
+      if (!p || !String(p.codigo || '').trim()) continue;
+      if (esPlanoPlaceholderFijo(p)) continue;
+      const frenteId = resolveFrenteIdFromPlano(p);
+      const detId = buildDeterministicPlanoDocId(p, frenteId);
+      const enriched: Plano = {
+        ...p,
+        frenteId,
+        conciliadoDrive: Boolean(
+          p.conciliadoDrive === true ||
+            (p.urlDrive && p.urlDrive.trim()) ||
+            (p.urlR2 && p.urlR2.trim())
+        ),
+        urlR2: p.urlR2 || prevR2ById.get(detId),
+      };
+      if (!validMap.has(detId)) {
+        validMap.set(detId, enriched);
+      }
+    }
+
+    const validos = Array.from(validMap.values());
+    setPlanos(validos);
+    try {
+      localStorage.setItem('cache_planos_132kv', JSON.stringify(validos));
+    } catch {}
+
+    if (elData) {
+      if (Number.isFinite(Number(elData.totalPlanificados)) && Number(elData.totalPlanificados) > 0) {
+        setTotalPlanificados(Math.round(Number(elData.totalPlanificados)));
+      }
+      if (elData.porFrente && typeof elData.porFrente === 'object') {
+        setPlanificadosPorFrente(elData.porFrente);
+      }
+      setElencosMeta({
+        fuente: String(elData.fuente || fuenteUsada),
+        ultimaSincronizacion: elData.ultimaSincronizacion || new Date().toISOString(),
+        archivosAnalizados: Array.isArray(elData.archivosAnalizados)
+          ? elData.archivosAnalizados.length
+          : 0,
+        folderId: String(elData.folderId || DEFAULT_ELENCOS_FOLDER_ID),
+        conciliadosTotal: Number.isFinite(Number(elData.conciliadosTotal))
+          ? Math.round(Number(elData.conciliadosTotal))
+          : 0,
+        conciliadosPorFrente:
+          elData.conciliadosPorFrente && typeof elData.conciliadosPorFrente === 'object'
+            ? elData.conciliadosPorFrente
+            : undefined,
+        apcCerradosResumen: Number.isFinite(Number(elData.apcCerradosResumen))
+          ? Math.round(Number(elData.apcCerradosResumen))
+          : 0,
+        aprobadosObsResumen: Number.isFinite(Number(elData.aprobadosObsResumen))
+          ? Math.round(Number(elData.aprobadosObsResumen))
+          : 0,
+      });
+    }
+
+    let eliminados = 0;
+    let sincronizados = validos.length;
+    const sess = cloudSessionRef.current;
+    if (sess) {
+      const resSync = await purgarYResincronizarPlanosFirestore(sess, validos);
+      sincronizados = resSync.sincronizados;
+      eliminados = resSync.eliminados;
+    }
+
+    setIsSyncing(false);
+    return { validos: sincronizados, eliminados, fuente: fuenteUsada };
+  }, [cloudSessionRef, elencosMeta.folderId, elencosMeta.fuente, planos, setIsSyncing]);
+
+    const planosConsolidados = useMemo(
+      () => consolidarCatalogoPlanos(planos, notasLibro),
+      [planos, notasLibro]
+    );
+
+    const planosEmitidosDrive = useMemo(
+      () => planosConsolidados.filter(esPlanoConciliadoEnDrive),
+      [planosConsolidados]
+    );
+
+    const evaluacionesPlanosMap = useMemo(
+      () => evaluarCatalogoPlanosBatch(planosConsolidados, notasLibro),
+      [planosConsolidados, notasLibro]
+    );
+
+    const equipamientoLista = useMemo(
+      () => extraerEquipamientoAprobado(notasLibro),
+      [notasLibro]
+    );
+
+    const value = useMemo<ObraContextType>(
     () => ({
       planos,
       setPlanos,
+      planosConsolidados,
+      planosEmitidosDrive,
+      evaluacionesPlanosMap,
+      equipamientoLista,
       hitos,
       setHitos,
       saveHitos,
@@ -1364,6 +1372,7 @@ export const ObraProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
       setElencosMeta,
       aplicarResultadoElencos,
       sincronizarElencosDrive,
+      limpiarYResincronizarPlanos,
       megabytesR2,
       setMegabytesR2,
       sincronizarDatos,
@@ -1400,6 +1409,10 @@ export const ObraProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
     }),
     [
       planos,
+      planosConsolidados,
+      planosEmitidosDrive,
+      evaluacionesPlanosMap,
+      equipamientoLista,
       hitos,
       saveHitos,
       totalPlanificados,
@@ -1407,6 +1420,7 @@ export const ObraProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
       elencosMeta,
       aplicarResultadoElencos,
       sincronizarElencosDrive,
+      limpiarYResincronizarPlanos,
       megabytesR2,
       sincronizarDatos,
       ultimoInforme,

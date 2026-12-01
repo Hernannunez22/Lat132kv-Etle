@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useCallback } from 'react';
+import React, { startTransition, useState, useEffect, useCallback } from 'react';
 import { useApp } from '../context/AppContext';
 import {
   X,
@@ -80,6 +80,7 @@ export const ModalConfiguracion: React.FC = () => {
     config,
     updateConfig,
     sincronizarDatos,
+    limpiarYResincronizarPlanos,
     cloudSyncStatus,
     cloudUserEmail,
     cloudRole,
@@ -145,6 +146,7 @@ export const ModalConfiguracion: React.FC = () => {
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [msgNube, setMsgNube] = useState<string | null>(null);
   const [errNube, setErrNube] = useState<string | null>(null);
+  const [purgandoPlanos, setPurgandoPlanos] = useState(false);
 
   const [probandoGemini, setProbandoGemini] = useState(false);
   const [diagnostico, setDiagnostico] = useState<DiagnosticoGeminiResult | null>(null);
@@ -430,8 +432,10 @@ export const ModalConfiguracion: React.FC = () => {
       r2AccountId: r2AccountId.trim(),
       r2Bucket: r2Bucket.trim(),
     });
-    setIsSettingsOpen(false);
-    sincronizarDatos();
+    startTransition(() => setIsSettingsOpen(false));
+    window.setTimeout(() => {
+      void sincronizarDatos();
+    }, 0);
   };
 
   const probarConexionGemini = async () => {
@@ -513,6 +517,44 @@ export const ModalConfiguracion: React.FC = () => {
                 <p className="text-[10px] text-slate-400 leading-relaxed">
                   Todos los pliegos, hitos, planos, minutas, notas de pedido, cruces y anotador se sincronizan en vivo en cualquier celular o notebook conectado.
                 </p>
+
+                <div className="pt-2 border-t border-slate-800/80 flex flex-wrap items-center justify-between gap-2">
+                  <div className="min-w-0">
+                    <div className="text-[11px] font-semibold text-slate-200">
+                      Mantenimiento de Catálogo de Planos (Firestore)
+                    </div>
+                    <div className="text-[10px] text-slate-400">
+                      Purga duplicados o huérfanos y re-sincroniza con IDs determinísticos.
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    disabled={purgandoPlanos}
+                    onClick={() => {
+                      setErrNube(null);
+                      setMsgNube(null);
+                      setPurgandoPlanos(true);
+                      window.setTimeout(async () => {
+                        try {
+                          const res = await limpiarYResincronizarPlanos();
+                          setMsgNube(
+                            `Catálogo depurado: ${res.validos} plano(s) válidos sincronizados y ${res.eliminados} duplicado(s)/huérfano(s) purgados en Firestore (${res.fuente}).`
+                          );
+                        } catch (e: any) {
+                          setErrNube(
+                            e?.message || 'Error al limpiar y re-sincronizar planos en Firestore.'
+                          );
+                        } finally {
+                          setPurgandoPlanos(false);
+                        }
+                      }, 0);
+                    }}
+                    className="px-2.5 py-1.5 rounded-lg bg-amber-600/20 hover:bg-amber-600/35 border border-amber-500/50 text-amber-200 text-[11px] font-bold inline-flex items-center gap-1.5 active:scale-95 transition-transform cursor-pointer disabled:opacity-50 shrink-0 whitespace-nowrap"
+                  >
+                    <RefreshCw className={`w-3.5 h-3.5 ${purgandoPlanos ? 'animate-spin' : ''}`} />
+                    <span>{purgandoPlanos ? 'Limpiando...' : 'Limpiar y Re-sincronizar'}</span>
+                  </button>
+                </div>
 
                 {cloudRole === 'admin' && (
                   <div className="pt-2.5 border-t border-slate-800/80 space-y-2.5">
@@ -1588,14 +1630,16 @@ export const ModalConfiguracion: React.FC = () => {
 
         <div className="pt-3 flex flex-wrap items-center justify-end gap-2 border-t border-slate-800">
           <button
-            onClick={() => setIsSettingsOpen(false)}
-            className="px-3.5 py-2 bg-slate-800 text-slate-300 rounded-xl text-xs font-semibold hover:bg-slate-700 cursor-pointer"
+            type="button"
+            onClick={() => startTransition(() => setIsSettingsOpen(false))}
+            className="px-3.5 py-2 bg-slate-800 text-slate-300 rounded-xl text-xs font-semibold hover:bg-slate-700 active:scale-95 transition-transform cursor-pointer"
           >
             Cancelar
           </button>
           <button
+            type="button"
             onClick={handleSave}
-            className="px-4 py-2 bg-sky-600 hover:bg-sky-500 text-white rounded-xl text-xs font-bold shadow-md flex items-center gap-1.5 cursor-pointer"
+            className="px-4 py-2 bg-sky-600 hover:bg-sky-500 text-white rounded-xl text-xs font-bold shadow-md flex items-center gap-1.5 active:scale-95 transition-transform cursor-pointer"
           >
             <Save className="w-3.5 h-3.5" />
             <span>Guardar y Conectar</span>

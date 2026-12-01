@@ -197,13 +197,15 @@ service cloud.firestore {
     function isValidPlano(data, workspaceId) {
       return data.keys().hasAll([
           'id', 'workspaceId', 'ownerId', 'memberUids', 'codigo', 'descripcion',
-          'disciplina', 'revision', 'proyecto', 'estado', 'selloApc',
-          'urlDrive', 'urlR2', 'fecha', 'createdAt', 'updatedAt'
+          'disciplina', 'revision', 'proyecto', 'frenteId', 'estado', 'selloApc',
+          'conciliadoDrive', 'urlDrive', 'urlR2', 'fecha', 'ordenServicioCodigo',
+          'observacionesAprobacion', 'createdAt', 'updatedAt'
         ]) &&
         data.keys().hasOnly([
           'id', 'workspaceId', 'ownerId', 'memberUids', 'codigo', 'descripcion',
-          'disciplina', 'revision', 'proyecto', 'estado', 'selloApc',
-          'urlDrive', 'urlR2', 'fecha', 'createdAt', 'updatedAt'
+          'disciplina', 'revision', 'proyecto', 'frenteId', 'estado', 'selloApc',
+          'conciliadoDrive', 'urlDrive', 'urlR2', 'fecha', 'ordenServicioCodigo',
+          'observacionesAprobacion', 'createdAt', 'updatedAt'
         ]) &&
         hasWorkspaceEnvelope(data, workspaceId) &&
         isStringBounded(data.codigo, 1, 80) &&
@@ -211,11 +213,15 @@ service cloud.firestore {
         isStringBounded(data.disciplina, 0, 120) &&
         isStringBounded(data.revision, 0, 32) &&
         isStringBounded(data.proyecto, 0, 120) &&
+        isStringBounded(data.frenteId, 0, 64) &&
         isStringBounded(data.estado, 0, 64) &&
         data.selloApc is bool &&
+        data.conciliadoDrive is bool &&
         isStringBounded(data.urlDrive, 0, 500) &&
         isStringBounded(data.urlR2, 0, 500) &&
-        isStringBounded(data.fecha, 0, 40);
+        isStringBounded(data.fecha, 0, 40) &&
+        isStringBounded(data.ordenServicioCodigo, 0, 80) &&
+        isStringBounded(data.observacionesAprobacion, 0, 1000);
     }
 
     function isValidInterferencia(data, workspaceId) {
@@ -802,7 +808,9 @@ service cloud.firestore {
           immutableEnvelopePreserved() &&
           incoming().diff(existing()).affectedKeys().hasOnly([
             'memberUids', 'codigo', 'descripcion', 'disciplina', 'revision',
-            'proyecto', 'estado', 'selloApc', 'urlDrive', 'urlR2', 'fecha', 'updatedAt'
+            'proyecto', 'frenteId', 'estado', 'selloApc', 'conciliadoDrive',
+            'urlDrive', 'urlR2', 'fecha', 'ordenServicioCodigo',
+            'observacionesAprobacion', 'updatedAt'
           ]);
         allow delete: if isValidId(workspaceId) && isValidId(planoId) && isWorkspaceMember(workspaceId);
       }

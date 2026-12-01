@@ -16,7 +16,6 @@ import {
 import { apiFetch, readJsonResponse, tryReadJsonResponse } from '../utils/apiClient';
 import { runWithDriveToken } from '../utils/googleAuth';
 import {
-  FIRESTORE_AUTO_SYNC_WRITES,
   deleteWorkspaceSubdoc,
   syncCompromisoToFirestore,
   syncMinutaToFirestore,
@@ -244,21 +243,19 @@ export const MinutasProvider: React.FC<{ children: ReactNode }> = ({ children })
       persistirMinutasLocal(mList, cList, npList);
       registrarSyncDrive('Minutas de Reunión', `${mList.length} minutas · ${cList.length} compromisos`);
 
-      if (FIRESTORE_AUTO_SYNC_WRITES) {
-        const sess = cloudSessionRef.current;
-        if (sess) {
-          const mNuevas = Array.isArray(data.minutasNuevas)
-            ? (data.minutasNuevas as MinutaReunion[])
-            : mList;
-          const cNuevos = Array.isArray(data.compromisosNuevos)
-            ? (data.compromisosNuevos as CompromisoMinuta[])
-            : [];
-          for (const m of mNuevas) {
-            await syncMinutaToFirestore(sess, m).catch(() => {});
-          }
-          for (const c of cNuevos) {
-            await syncCompromisoToFirestore(sess, c).catch(() => {});
-          }
+      const sess = cloudSessionRef.current;
+      if (sess) {
+        const mNuevas = Array.isArray(data.minutasNuevas)
+          ? (data.minutasNuevas as MinutaReunion[])
+          : mList;
+        const cNuevos = Array.isArray(data.compromisosNuevos)
+          ? (data.compromisosNuevos as CompromisoMinuta[])
+          : [];
+        for (const m of mNuevas) {
+          await syncMinutaToFirestore(sess, m).catch(() => {});
+        }
+        for (const c of cNuevos) {
+          await syncCompromisoToFirestore(sess, c).catch(() => {});
         }
       }
 

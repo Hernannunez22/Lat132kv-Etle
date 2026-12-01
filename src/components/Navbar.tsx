@@ -1,5 +1,5 @@
-import React, { useEffect, useRef } from 'react';
-import { useApp } from '../context/AppContext';
+import React, { startTransition, useEffect, useRef } from 'react';
+import { useUI } from '../context/UIContext';
 import { TabType } from '../types';
 import {
   BarChart3,
@@ -31,30 +31,23 @@ const NAV_ITEMS: NavItem[] = [
   { id: 'chat', label: 'Chat IA', Icon: MessageSquare },
 ];
 
-export const Navbar: React.FC = React.memo(() => {
-  const { activeTab, setActiveTab } = useApp();
-  const navRef = useRef<HTMLElement | null>(null);
+export const Navbar: React.FC = () => {
+  const { activeTab, setActiveTab } = useUI();
   const activeBtnRef = useRef<HTMLButtonElement | null>(null);
 
   useEffect(() => {
-    const nav = navRef.current;
-    const btn = activeBtnRef.current;
-    if (!nav || !btn) return;
-    if (nav.scrollWidth <= nav.clientWidth + 2) return;
-
-    const raf = window.requestAnimationFrame(() => {
-      btn.scrollIntoView({
+    const rafId = window.requestAnimationFrame(() => {
+      activeBtnRef.current?.scrollIntoView({
         behavior: 'smooth',
         block: 'nearest',
         inline: 'center',
       });
     });
-    return () => window.cancelAnimationFrame(raf);
+    return () => window.cancelAnimationFrame(rafId);
   }, [activeTab]);
 
   return (
     <nav
-      ref={navRef}
       aria-label="Navegación principal"
       className="fixed bottom-0 inset-x-0 z-50 h-16 bg-[#0f172a]/95 border-t border-slate-800/90 flex items-center justify-start md:justify-around gap-1 px-2 overflow-x-auto flex-nowrap no-scrollbar scroll-smooth backdrop-blur-2xl"
     >
@@ -65,9 +58,9 @@ export const Navbar: React.FC = React.memo(() => {
             key={id}
             ref={isActive ? activeBtnRef : undefined}
             type="button"
-            onClick={() => setActiveTab(id)}
+            onClick={() => startTransition(() => setActiveTab(id))}
             aria-current={isActive ? 'page' : undefined}
-            className={`flex flex-col items-center justify-center min-w-[68px] shrink-0 px-2 py-1.5 rounded-xl transition-colors cursor-pointer whitespace-nowrap ${
+            className={`flex flex-col items-center justify-center min-w-[68px] shrink-0 px-2 py-1.5 rounded-xl transition-transform transition-colors active:scale-95 cursor-pointer whitespace-nowrap ${
               isActive
                 ? 'text-sky-400 font-bold bg-sky-500/10'
                 : 'text-slate-400 hover:text-slate-200 font-medium'
@@ -80,4 +73,5 @@ export const Navbar: React.FC = React.memo(() => {
       })}
     </nav>
   );
-});
+};
+

@@ -3,7 +3,6 @@ import React, {
   useContext,
   useState,
   useEffect,
-  useRef,
   useCallback,
   useMemo,
   ReactNode,
@@ -17,34 +16,19 @@ import {
   extraerDriveFolderId,
   getGoogleDriveAccessToken,
   getGoogleDriveTokenInfo,
-  getDriveNeedsReauth,
   markDriveConsentNeeded,
   runWithDriveToken,
   setDriveExpiredNotice,
-  setDriveNeedsReauth as setDriveNeedsReauthAuth,
   signInWithGoogleDrive,
   subscribeDriveExpiredNotice,
-  subscribeDriveNeedsReauth,
   subscribeDriveToken,
   trySilentGoogleDriveRefresh,
 } from '../utils/googleAuth';
+import { syncWorkspaceSettingsFields } from '../utils/firestoreSync';
 import { useAuth } from './AuthContext';
 import { DriveSyncSnapshot } from './sharedTypes';
 
-export interface DriveDocSummary {
-  id: string;
-  driveFileId: string;
-  nombre: string;
-  rutaCarpeta: string;
-  driveUrl: string;
-  paginas: number;
-  caracteresTexto: number;
-  fechaSubida: string;
-}
-
 export interface DriveContextType {
-  driveDocs: DriveDocSummary[];
-  setDriveDocs: React.Dispatch<React.SetStateAction<DriveDocSummary[]>>;
   driveDocsCount: number;
   setDriveDocsCount: React.Dispatch<React.SetStateAction<number>>;
   hasDriveToken: boolean;
@@ -74,16 +58,13 @@ export interface DriveContextType {
     omitidosExistentes: number;
     nombresNuevos: string[];
   }>;
-  driveNeedsReauth: boolean;
-  setDriveNeedsReauth: (val: boolean) => void;
 }
 
 const DriveContext = createContext<DriveContextType | undefined>(undefined);
 
 export const DriveProvider: React.FC<{ children: ReactNode }> = ({ children }) => {
-  const { cloudSyncStatus, cloudUserEmail } = useAuth();
+  const { cloudSessionRef, cloudSyncStatus } = useAuth();
 
-  const [driveDocs, setDriveDocs] = useState<DriveDocSummary[]>([]);
   const [driveDocsCount, setDriveDocsCount] = useState<number>(0);
   const [hasDriveToken, setHasDriveToken] = useState<boolean>(() => Boolean(getGoogleDriveAccessToken()));
   const [driveTokenExpiredNotice, setDriveTokenExpiredNotice] = useState<string | null>(null);
@@ -113,12 +94,19 @@ export const DriveProvider: React.FC<{ children: ReactNode }> = ({ children }) =
     } catch {}
   }, []);
 
-  const setDriveFolderId = useCallback((val: string) => {
-    setDriveFolderIdState(val);
-    try {
-      localStorage.setItem('drive_folder_notas_libro_132kv', val);
-    } catch {}
-  }, []);
+  const setDriveFolderId = useCallback(
+    (val: string) => {
+      setDriveFolderIdState(val);
+      try {
+        localStorage.setItem('drive_folder_notas_libro_132kv', val);
+      } catch {}
+      const sess = cloudSessionRef.current;
+      if (sess && sess.role === 'admin' && val.trim()) {
+        syncWorkspaceSettingsFields(sess, { defaultDriveFolderId: val.trim() }).catch(() => {});
+      }
+    },
+    [cloudSessionRef]
+  );
 
   const [driveConnectionState, setDriveConnectionState] = useState<DriveConnectionState>(() => {
     const info = getGoogleDriveTokenInfo();
@@ -331,18 +319,6 @@ export const DriveProvider: React.FC<{ children: ReactNode }> = ({ children }) =
     clearDriveExpiredNotice();
   }, []);
 
-  const [driveNeedsReauth, setDriveNeedsReauthInternal] = useState<boolean>(() => getDriveNeedsReauth());
-  useEffect(() => {
-    return subscribeDriveNeedsReauth(val => {
-      setDriveNeedsReauthInternal(val);
-    });
-  }, []);
-
-  const setDriveNeedsReauth = useCallback((val: boolean) => {
-    setDriveNeedsReauthInternal(val);
-    setDriveNeedsReauthAuth(val);
-  }, []);
-
   const intentarRenovarDriveSilencioso = useCallback(async (): Promise<boolean> => {
     const token = await trySilentGoogleDriveRefresh();
     const ok = Boolean(token);
@@ -403,22 +379,6 @@ export const DriveProvider: React.FC<{ children: ReactNode }> = ({ children }) =
     }));
   }, []);
 
-  const silentRefreshAttemptedRef = useRef<string>('');
-  useEffect(() => {
-    if (cloudSyncStatus !== 'sincronizado' || !cloudUserEmail || hasDriveToken) return;
-    const key = `${cloudUserEmail}:${extraerDriveFolderId(driveFolderId)}`;
-    if (silentRefreshAttemptedRef.current === key) return;
-    silentRefreshAttemptedRef.current = key;
-    void trySilentGoogleDriveRefresh()
-      .then(token => {
-        if (token) {
-          setHasDriveToken(true);
-          clearDriveExpiredNotice();
-        }
-      })
-      .catch(() => {});
-  }, [cloudSyncStatus, cloudUserEmail, hasDriveToken, driveFolderId]);
-
   const sincronizarDocsTecnicosDrive = useCallback(
     async (params?: { folderId?: string; maxNuevos?: number }) => {
       const data = await runWithDriveToken(async token => {
@@ -443,9 +403,6 @@ export const DriveProvider: React.FC<{ children: ReactNode }> = ({ children }) =
 
       const total = Number(data.totalIndexados || 0);
       setDriveDocsCount(total);
-      if (Array.isArray(data.docs)) {
-        setDriveDocs(data.docs as DriveDocSummary[]);
-      }
       registrarSyncDrive('Docs Técnicos Drive', `${total} documentos técnicos en caché`);
       return {
         totalIndexados: total,
@@ -457,40 +414,8 @@ export const DriveProvider: React.FC<{ children: ReactNode }> = ({ children }) =
     [driveFolderId, registrarSyncDrive]
   );
 
-  // Carga automática inicial de documentos técnicos desde Drive/caché del servidor al montar o activar token
-  const autoDocsSyncedKeyRef = useRef<string>('');
-  useEffect(() => {
-    let cancelled = false;
-    void apiFetch('/api/drive-docs')
-      .then(r => (r.ok ? tryReadJsonResponse(r) : null))
-      .then(dd => {
-        if (!cancelled && dd) {
-          if (typeof dd.total === 'number') {
-            setDriveDocsCount(dd.total);
-          }
-          if (Array.isArray(dd.docs)) {
-            setDriveDocs(dd.docs as DriveDocSummary[]);
-          }
-        }
-      })
-      .catch(() => {});
-
-    const token = getGoogleDriveAccessToken();
-    const targetFolder = extraerDriveFolderId(driveFolderId);
-    const syncKey = `${token ? token.slice(-16) : ''}:${targetFolder}`;
-    if (hasDriveToken && token && autoDocsSyncedKeyRef.current !== syncKey) {
-      autoDocsSyncedKeyRef.current = syncKey;
-      void sincronizarDocsTecnicosDrive({ folderId: targetFolder, maxNuevos: 15 }).catch(() => {});
-    }
-    return () => {
-      cancelled = true;
-    };
-  }, [hasDriveToken, driveFolderId, sincronizarDocsTecnicosDrive]);
-
   const value = useMemo<DriveContextType>(
     () => ({
-      driveDocs,
-      setDriveDocs,
       driveDocsCount,
       setDriveDocsCount,
       hasDriveToken,
@@ -509,11 +434,8 @@ export const DriveProvider: React.FC<{ children: ReactNode }> = ({ children }) =
       conectarGoogleDriveChat,
       desconectarGoogleDrive,
       sincronizarDocsTecnicosDrive,
-      driveNeedsReauth,
-      setDriveNeedsReauth,
     }),
     [
-      driveDocs,
       driveDocsCount,
       hasDriveToken,
       driveTokenExpiredNotice,
@@ -528,8 +450,6 @@ export const DriveProvider: React.FC<{ children: ReactNode }> = ({ children }) =
       conectarGoogleDriveChat,
       desconectarGoogleDrive,
       sincronizarDocsTecnicosDrive,
-      driveNeedsReauth,
-      setDriveNeedsReauth,
     ]
   );
 

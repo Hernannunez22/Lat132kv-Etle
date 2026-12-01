@@ -1,23 +1,63 @@
 import { FrenteObra, Hito, Plano, Interferencia } from '../types';
 
-// Totales contractuales de respaldo inmediato (se actualizan automáticamente cuando Google Drive lee "Seguimiento de Elencos")
+// Total oficial de planos del Elenco Consolidado (Google Sheet: Seguimiento de Elencos)
 export const TOTAL_PLANIFICADOS_CONTRATO_GLOBAL = 543;
 
-export const PLANIFICADOS_POR_FRENTE_CONTRATO: Record<string, number> = {
-  LAT: 159,
-  Leales: 170,
-  'Villa Quinteros': 114,
-  Bracho: 100,
-};
-
-export function matchPlanoFrente(proyecto: string, frenteId: string): boolean {
+export function matchPlanoFrente(
+  proyecto: string,
+  frenteId: string,
+  codigo?: string
+): boolean {
   if (!frenteId || frenteId === 'TODOS') return true;
   const p = (proyecto || '').toLowerCase();
-  if (frenteId === 'LAT') return p.includes('lat') || (p.includes('bracho') && p.includes('villa'));
-  if (frenteId === 'Leales') return p.includes('leales');
-  if (frenteId === 'Villa Quinteros') return (p.includes('quinteros') || p.includes('vq')) && !p.includes('lat');
-  if (frenteId === 'Bracho') return p.includes('bracho') && !p.includes('lat') && !p.includes('villa');
+  const c = (codigo || '').toUpperCase().replace(/_/g, '-').trim();
+
+  if (frenteId === 'LAT') {
+    if (p.includes('lat') || (p.includes('bracho') && p.includes('villa')) || p.includes('linea')) {
+      return true;
+    }
+    return /^(?:L-EB-VQ|LAT-)/.test(c) || c.includes('L-EB-VQ');
+  }
+  if (frenteId === 'Leales') {
+    if (p.includes('leales')) return true;
+    return /^ET-LE\b/.test(c);
+  }
+  if (frenteId === 'Villa Quinteros') {
+    if ((p.includes('quinteros') || /\bvq\b/.test(p)) && !p.includes('lat')) return true;
+    return /^ET-VQ\b/.test(c);
+  }
+  if (frenteId === 'Bracho') {
+    if ((p.includes('bracho') || /\beb\b/.test(p)) && !p.includes('lat') && !p.includes('villa')) {
+      return true;
+    }
+    return /^ET-(?:BR|EB)\b/.test(c);
+  }
   return p.includes(frenteId.toLowerCase());
+}
+
+export function resolveFrenteIdFromPlano(
+  plano: Pick<Plano, 'codigo' | 'proyecto' | 'frenteId'>
+): string {
+  const explicit = String(plano.frenteId || '').trim();
+  if (
+    explicit === 'LAT' ||
+    explicit === 'Leales' ||
+    explicit === 'Villa Quinteros' ||
+    explicit === 'Bracho'
+  ) {
+    return explicit;
+  }
+  const c = (plano.codigo || '').toUpperCase().replace(/_/g, '-').trim();
+  if (/^(?:L-EB-VQ|LAT-)/.test(c) || c.includes('L-EB-VQ')) return 'LAT';
+  if (/^ET-LE\b/.test(c)) return 'Leales';
+  if (/^ET-VQ\b/.test(c)) return 'Villa Quinteros';
+  if (/^ET-(?:BR|EB)\b/.test(c)) return 'Bracho';
+
+  if (matchPlanoFrente(plano.proyecto || '', 'LAT', plano.codigo)) return 'LAT';
+  if (matchPlanoFrente(plano.proyecto || '', 'Leales', plano.codigo)) return 'Leales';
+  if (matchPlanoFrente(plano.proyecto || '', 'Villa Quinteros', plano.codigo)) return 'Villa Quinteros';
+  if (matchPlanoFrente(plano.proyecto || '', 'Bracho', plano.codigo)) return 'Bracho';
+  return explicit || 'GENERAL';
 }
 
 export const FRENTES_OBRA: FrenteObra[] = [
@@ -190,63 +230,73 @@ export const HITOS_CONTRATUALES_INICIALES_FIJOS: Hito[] = [
   }
 ];
 
-export const PLANOS_INICIALES_FIJOS: Plano[] = [
-  // LAT El Bracho - Villa Quinteros (18 planos)
-  { codigo: "L-EB-VQ-OC-PL-500", descripcion: "Planimetría y Altimetría General de la Traza LAT 132 kV (Progresivas 00k+000 a 56k+400)", disciplina: "Civil / Traza", revision: "0", proyecto: "LAT El Bracho - Villa Quinteros", estado: "Aprobado", selloApc: true, fecha: "2025-11-15" },
-  { codigo: "L-EB-VQ-OC-PL-501", descripcion: "Cálculo y Tipologías de Fundaciones Monobloque y Pilotes para Postes de H°A°", disciplina: "Civil / Fundaciones", revision: "A", proyecto: "LAT El Bracho - Villa Quinteros", estado: "En Revisión", selloApc: false, fecha: "2025-12-01" },
-  { codigo: "L-EB-VQ-OC-PL-502", descripcion: "Detalles Constructivos de Fundaciones Especiales para Vértices y Retenciones", disciplina: "Civil / Estructuras", revision: "0", proyecto: "LAT El Bracho - Villa Quinteros", estado: "Aprobado", selloApc: true, fecha: "2025-12-10" },
-  { codigo: "L-EB-VQ-OC-MD-501", descripcion: "Memoria Técnica de Estudio Geotécnico y Ensayos de Suelo SPT a lo largo de Traza", disciplina: "Geotecnia", revision: "B", proyecto: "LAT El Bracho - Villa Quinteros", estado: "En Revisión", selloApc: false, fecha: "2025-12-15" },
-  { codigo: "L-EB-VQ-OC-MD-503", descripcion: "Memoria Descriptiva de Caminos de Acceso, Instalación de Obrador y Plan Logístico", disciplina: "Civil / Obrador", revision: "0", proyecto: "LAT El Bracho - Villa Quinteros", estado: "Aprobado", selloApc: true, fecha: "2025-11-20" },
-  { codigo: "L-EB-VQ-OC-PL-011", descripcion: "Perfil Longitudinal y Detalle de Cruce Especial sobre Gasoducto Troncal Norte TGN", disciplina: "Interferencias", revision: "A", proyecto: "LAT El Bracho - Villa Quinteros", estado: "En Trámite", selloApc: false, fecha: "2026-01-10" },
-  { codigo: "L-EB-VQ-OC-PL-012", descripcion: "Perfil Longitudinal y Gálibo Vertical en Cruce con Ruta Nacional N° 38 (DNV)", disciplina: "Interferencias", revision: "A", proyecto: "LAT El Bracho - Villa Quinteros", estado: "En Trámite", selloApc: false, fecha: "2026-01-12" },
-  { codigo: "L-EB-VQ-OC-PN-002", descripcion: "Plano Catastral de Parcelario Afectado por Servidumbre Administrativa de Electroducto", disciplina: "Catastro / SAE", revision: "0", proyecto: "LAT El Bracho - Villa Quinteros", estado: "Aprobado", selloApc: true, fecha: "2025-11-30" },
-  { codigo: "L-EB-VQ-OEM-PL-200", descripcion: "Arboladura y Siluetas de Estructuras de Hormigón Armado para 132 kV Simple Terna", disciplina: "Electromecánico", revision: "0", proyecto: "LAT El Bracho - Villa Quinteros", estado: "Aprobado", selloApc: true, fecha: "2025-12-20" },
-  { codigo: "L-EB-VQ-OEM-PL-300", descripcion: "Conjunto General de Morsetería y Herrajes de Suspensión y Retención 132 kV", disciplina: "Electromecánico", revision: "A", proyecto: "LAT El Bracho - Villa Quinteros", estado: "En Revisión", selloApc: false, fecha: "2026-01-05" },
-  { codigo: "L-EB-VQ-OEM-PL-301", descripcion: "Cadenas de Aisladores de Vidrio Templado Tipo Fog / Estándar para 132 kV", disciplina: "Electromecánico", revision: "0", proyecto: "LAT El Bracho - Villa Quinteros", estado: "Aprobado", selloApc: true, fecha: "2026-01-08" },
-  { codigo: "L-EB-VQ-OEM-PL-302", descripcion: "Distribución de Amortiguadores Tipo Stockbridge para Conductor Al/Ac 300/50 mm²", disciplina: "Electromecánico", revision: "0", proyecto: "LAT El Bracho - Villa Quinteros", estado: "Aprobado", selloApc: true, fecha: "2026-01-15" },
-  { codigo: "L-EB-VQ-OEM-PL-510", descripcion: "Tabla de Tensado y Flechado de Conductores Al/Ac y Cable de Guardia OPGW", disciplina: "Cálculo Mecánico", revision: "A", proyecto: "LAT El Bracho - Villa Quinteros", estado: "En Revisión", selloApc: false, fecha: "2026-01-20" },
-  { codigo: "L-EB-VQ-OEM-ET-001", descripcion: "Especificación Técnica de Provisión de Conductor de Aluminio con Alma de Acero", disciplina: "Suministros", revision: "0", proyecto: "LAT El Bracho - Villa Quinteros", estado: "Aprobado", selloApc: true, fecha: "2025-12-05" },
-  { codigo: "L-EB-VQ-OEM-ET-002", descripcion: "Especificación Técnica para Cable Guardia con Fibras Ópticas Incorporadas (OPGW)", disciplina: "Suministros", revision: "0", proyecto: "LAT El Bracho - Villa Quinteros", estado: "Aprobado", selloApc: true, fecha: "2025-12-08" },
-  { codigo: "L-EB-VQ-OEM-MD-300", descripcion: "Memoria de Cálculo de Puesta a Tierra (PAT) de Estructuras y Dispersores Contrapeso", disciplina: "Puesta a Tierra", revision: "A", proyecto: "LAT El Bracho - Villa Quinteros", estado: "En Revisión", selloApc: false, fecha: "2026-01-25" },
-  { codigo: "L-EB-VQ-OE-MD-001", descripcion: "Estudio de Coordinación de Aislamiento y Sobretensiones Atmosféricas LAT 132 kV", disciplina: "Estudios Eléctricos", revision: "B", proyecto: "LAT El Bracho - Villa Quinteros", estado: "En Revisión", selloApc: false, fecha: "2026-02-01" },
-  { codigo: "L-EB-VQ-TCYP-PL-100", descripcion: "Diagrama de Empalmes y Cajas de Conexión de Fibra Óptica OPGW en Estructuras", disciplina: "Telecomunicaciones", revision: "0", proyecto: "LAT El Bracho - Villa Quinteros", estado: "Aprobado", selloApc: true, fecha: "2026-02-05" },
+// Descripciones exactas de los 48 registros estáticos heredados que no tenían respaldo real en Drive
+const LEGACY_PLACEHOLDER_PLANOS = new Map<string, string>([
+  ['L-EB-VQ-OC-PL-500', 'Planimetría y Altimetría General de la Traza LAT 132 kV (Progresivas 00k+000 a 56k+400)'],
+  ['L-EB-VQ-OC-PL-501', 'Cálculo y Tipologías de Fundaciones Monobloque y Pilotes para Postes de H°A°'],
+  ['L-EB-VQ-OC-PL-502', 'Detalles Constructivos de Fundaciones Especiales para Vértices y Retenciones'],
+  ['L-EB-VQ-OC-MD-501', 'Memoria Técnica de Estudio Geotécnico y Ensayos de Suelo SPT a lo largo de Traza'],
+  ['L-EB-VQ-OC-MD-503', 'Memoria Descriptiva de Caminos de Acceso, Instalación de Obrador y Plan Logístico'],
+  ['L-EB-VQ-OC-PL-011', 'Perfil Longitudinal y Detalle de Cruce Especial sobre Gasoducto Troncal Norte TGN'],
+  ['L-EB-VQ-OC-PL-012', 'Perfil Longitudinal y Gálibo Vertical en Cruce con Ruta Nacional N° 38 (DNV)'],
+  ['L-EB-VQ-OC-PN-002', 'Plano Catastral de Parcelario Afectado por Servidumbre Administrativa de Electroducto'],
+  ['L-EB-VQ-OEM-PL-200', 'Arboladura y Siluetas de Estructuras de Hormigón Armado para 132 kV Simple Terna'],
+  ['L-EB-VQ-OEM-PL-300', 'Conjunto General de Morsetería y Herrajes de Suspensión y Retención 132 kV'],
+  ['L-EB-VQ-OEM-PL-301', 'Cadenas de Aisladores de Vidrio Templado Tipo Fog / Estándar para 132 kV'],
+  ['L-EB-VQ-OEM-PL-302', 'Distribución de Amortiguadores Tipo Stockbridge para Conductor Al/Ac 300/50 mm²'],
+  ['L-EB-VQ-OEM-PL-510', 'Tabla de Tensado y Flechado de Conductores Al/Ac y Cable de Guardia OPGW'],
+  ['L-EB-VQ-OEM-ET-001', 'Especificación Técnica de Provisión de Conductor de Aluminio con Alma de Acero'],
+  ['L-EB-VQ-OEM-ET-002', 'Especificación Técnica para Cable Guardia con Fibras Ópticas Incorporadas (OPGW)'],
+  ['L-EB-VQ-OEM-MD-300', 'Memoria de Cálculo de Puesta a Tierra (PAT) de Estructuras y Dispersores Contrapeso'],
+  ['L-EB-VQ-OE-MD-001', 'Estudio de Coordinación de Aislamiento y Sobretensiones Atmosféricas LAT 132 kV'],
+  ['L-EB-VQ-TCYP-PL-100', 'Diagrama de Empalmes y Cajas de Conexión de Fibra Óptica OPGW en Estructuras'],
+  ['ET-LE-OC-PL-500', 'Plano de Movimiento de Suelos, Plataforma y Nivelación General ET Leales'],
+  ['ET-LE-OC-PL-501', 'Replanteo General y Coordenadas de Pórticos y Bases de Equipos 132 kV'],
+  ['ET-LE-OC-PL-505', 'Fundaciones de Hormigón Armado para Transformadores de Potencia 132/33/13.2 kV'],
+  ['ET-LE-OC-MD-513', 'Estudio Geotécnico, Perfiles Estratigráficos y Capacidad Portante Predio ET Leales'],
+  ['ET-LE-OC-PL-520', 'Red de Desagües Pluviales, Fosas de Retención de Aceite y Separador de Hidrocarburos'],
+  ['ET-LE-OEM-PL-300', 'Disposición Electromecánica General en Planta - Campo de 132 kV y Transformación'],
+  ['ET-LE-OEM-PL-301', 'Cortes Electromecánicos Transversales y Longitudinales - Campo 132 kV'],
+  ['ET-LE-OEM-PL-310', 'Detalle de Conexiones de Alta Tensión a Interruptores y Seccionadores de 132 kV'],
+  ['ET-LE-OEM-PL-313', 'Malla de Puesta a Tierra (PAT) Principal en Cobre y Cálculo de Tensiones Paso/Contacto'],
+  ['ET-LE-OEM-ET-001', 'Especificación Técnica y Planilla Garantizada (PTG) Transformador 30/30/30 MVA'],
+  ['ET-LE-OEM-ET-002', 'Especificación Técnica de Interruptores Tripolares en SF6 132 kV 2000 A 31.5 kA'],
+  ['ET-LE-OEM-ET-003', 'Especificación Técnica de Seccionadores de Barra y Línea con Cuchilla de PAT'],
+  ['ET-LE-OE-MD-001', 'Estudio Eléctrico de Flujo de Potencia, Cortocircuito y Regulación de Tensión Etapa I/II'],
+  ['ET-LE-TCYP-PL-100', 'Diagrama Unifilar General de Medición, Protección y Comando 132 / 33 / 13.2 kV'],
+  ['ET-LE-TCYP-PL-105', 'Esquema Funcional de Disparo, Bloqueo y Recierre Automático Campo 132 kV'],
+  ['ET-LE-TCYP-DG-001', 'Arquitectura del Sistema de Telecontrol y Comunicaciones SCADA bajo Protocolo IEC 61850'],
+  ['ET-VQ-OC-MD-510', 'Memoria Técnica y Geotécnica de Adecuación Civil y Ampliación de Pórticos ET VQ'],
+  ['ET-VQ-OC-PL-500', 'Planimetría de Nuevos Accesos y Adecuación de Calzadas Internas ET Villa Quinteros'],
+  ['ET-VQ-OC-PL-501', 'Bases de Hormigón Armado para Nuevos Transformadores de Medición (TI / TV) 132 kV'],
+  ['ET-VQ-OEM-PL-300', 'Disposición Electromecánica de Ampliación de Campo de Entrada LAT 132 kV'],
+  ['ET-VQ-OEM-PL-313', 'Vinculación de Malla de Puesta a Tierra Existente con Nuevo Sector de Ampliación'],
+  ['ET-VQ-OEM-ET-001', 'Especificación Técnica para Transformadores de Corriente y Tensión 132 kV'],
+  ['ET-VQ-OEM-PL-320', 'Disposición de Descargadores de Sobretensión de Óxido de Zinc (ZnO) en Llegada LAT'],
+  ['ET-VQ-TCYP-PL-100', 'Esquema Unifilar y de Protecciones Diferencial de Barras y Distancia de Línea (21)'],
+  ['ET-VQ-TCYP-DG-001', 'Integración de Señales de Telecontrol a Unidad Terminal Remota (RTU) Existente'],
+  ['ET-VQ-TCYP-PL-200', 'Listado de Cables de Comando, Señalización y Alimentación Auxiliar de CC y CA'],
+  ['ET-BR-OC-MD-501', 'Estudio Geotécnico y Verificación de Estabilidad para Campo de Salida ET El Bracho'],
+  ['ET-BR-OC-PL-500', 'Plano de Replanteo y Fundaciones de Pórtico Terminal de Salida 132 kV'],
+  ['ET-BR-OEM-PL-300', 'Disposición Electromecánica y Vano Flojo de Salida de Línea hacia Villa Quinteros'],
+  ['ET-BR-TCYP-PL-101', 'Adecuación de Paneles de Protección y Acople Óptico de Teleprotección ET El Bracho'],
+]);
 
-  // ET Leales (16 planos)
-  { codigo: "ET-LE-OC-PL-500", descripcion: "Plano de Movimiento de Suelos, Plataforma y Nivelación General ET Leales", disciplina: "Civil / Suelos", revision: "0", proyecto: "ET Leales", estado: "Aprobado", selloApc: true, fecha: "2025-11-25" },
-  { codigo: "ET-LE-OC-PL-501", descripcion: "Replanteo General y Coordenadas de Pórticos y Bases de Equipos 132 kV", disciplina: "Civil / Replanteo", revision: "A", proyecto: "ET Leales", estado: "En Revisión", selloApc: false, fecha: "2025-12-18" },
-  { codigo: "ET-LE-OC-PL-505", descripcion: "Fundaciones de Hormigón Armado para Transformadores de Potencia 132/33/13.2 kV", disciplina: "Civil / Estructuras", revision: "A", proyecto: "ET Leales", estado: "En Revisión", selloApc: false, fecha: "2026-01-14" },
-  { codigo: "ET-LE-OC-MD-513", descripcion: "Estudio Geotécnico, Perfiles Estratigráficos y Capacidad Portante Predio ET Leales", disciplina: "Geotecnia", revision: "0", proyecto: "ET Leales", estado: "Aprobado", selloApc: true, fecha: "2025-11-18" },
-  { codigo: "ET-LE-OC-PL-520", descripcion: "Red de Desagües Pluviales, Fosas de Retención de Aceite y Separador de Hidrocarburos", disciplina: "Civil / Hidráulica", revision: "B", proyecto: "ET Leales", estado: "En Revisión", selloApc: false, fecha: "2026-01-18" },
-  { codigo: "ET-LE-OEM-PL-300", descripcion: "Disposición Electromecánica General en Planta - Campo de 132 kV y Transformación", disciplina: "Electromecánico", revision: "0", proyecto: "ET Leales", estado: "Aprobado", selloApc: true, fecha: "2025-12-22" },
-  { codigo: "ET-LE-OEM-PL-301", descripcion: "Cortes Electromecánicos Transversales y Longitudinales - Campo 132 kV", disciplina: "Electromecánico", revision: "A", proyecto: "ET Leales", estado: "En Revisión", selloApc: false, fecha: "2026-01-10" },
-  { codigo: "ET-LE-OEM-PL-310", descripcion: "Detalle de Conexiones de Alta Tensión a Interruptores y Seccionadores de 132 kV", disciplina: "Electromecánico", revision: "0", proyecto: "ET Leales", estado: "Aprobado", selloApc: true, fecha: "2026-01-22" },
-  { codigo: "ET-LE-OEM-PL-313", descripcion: "Malla de Puesta a Tierra (PAT) Principal en Cobre y Cálculo de Tensiones Paso/Contacto", disciplina: "Puesta a Tierra", revision: "A", proyecto: "ET Leales", estado: "En Revisión", selloApc: false, fecha: "2026-01-28" },
-  { codigo: "ET-LE-OEM-ET-001", descripcion: "Especificación Técnica y Planilla Garantizada (PTG) Transformador 30/30/30 MVA", disciplina: "Equipos Mayores", revision: "0", proyecto: "ET Leales", estado: "Aprobado", selloApc: true, fecha: "2025-12-02" },
-  { codigo: "ET-LE-OEM-ET-002", descripcion: "Especificación Técnica de Interruptores Tripolares en SF6 132 kV 2000 A 31.5 kA", disciplina: "Equipos Mayores", revision: "0", proyecto: "ET Leales", estado: "Aprobado", selloApc: true, fecha: "2025-12-04" },
-  { codigo: "ET-LE-OEM-ET-003", descripcion: "Especificación Técnica de Seccionadores de Barra y Línea con Cuchilla de PAT", disciplina: "Equipos Mayores", revision: "0", proyecto: "ET Leales", estado: "Aprobado", selloApc: true, fecha: "2025-12-07" },
-  { codigo: "ET-LE-OE-MD-001", descripcion: "Estudio Eléctrico de Flujo de Potencia, Cortocircuito y Regulación de Tensión Etapa I/II", disciplina: "Estudios Eléctricos", revision: "A", proyecto: "ET Leales", estado: "En Revisión", selloApc: false, fecha: "2026-01-30" },
-  { codigo: "ET-LE-TCYP-PL-100", descripcion: "Diagrama Unifilar General de Medición, Protección y Comando 132 / 33 / 13.2 kV", disciplina: "Control y Protecciones", revision: "0", proyecto: "ET Leales", estado: "Aprobado", selloApc: true, fecha: "2026-01-16" },
-  { codigo: "ET-LE-TCYP-PL-105", descripcion: "Esquema Funcional de Disparo, Bloqueo y Recierre Automático Campo 132 kV", disciplina: "Control y Protecciones", revision: "A", proyecto: "ET Leales", estado: "En Revisión", selloApc: false, fecha: "2026-02-02" },
-  { codigo: "ET-LE-TCYP-DG-001", descripcion: "Arquitectura del Sistema de Telecontrol y Comunicaciones SCADA bajo Protocolo IEC 61850", disciplina: "Comunicaciones", revision: "A", proyecto: "ET Leales", estado: "En Revisión", selloApc: false, fecha: "2026-02-04" },
+export function esPlanoPlaceholderFijo(p: Partial<Plano> | null | undefined): boolean {
+  if (!p) return true;
+  if (p.conciliadoDrive === true) return false;
+  if ((p.urlDrive || '').trim() || (p.urlR2 || '').trim() || (p.ordenServicioCodigo || '').trim()) {
+    return false;
+  }
+  const cod = String(p.codigo || '').trim().toUpperCase().replace(/_/g, '-');
+  const legacyDesc = LEGACY_PLACEHOLDER_PLANOS.get(cod);
+  if (!legacyDesc) return false;
+  const desc = String(p.descripcion || '').trim();
+  return !desc || desc === legacyDesc;
+}
 
-  // ET Villa Quinteros (10 planos)
-  { codigo: "ET-VQ-OC-MD-510", descripcion: "Memoria Técnica y Geotécnica de Adecuación Civil y Ampliación de Pórticos ET VQ", disciplina: "Civil / Suelos", revision: "0", proyecto: "ET Villa Quinteros", estado: "Aprobado", selloApc: true, fecha: "2025-11-28" },
-  { codigo: "ET-VQ-OC-PL-500", descripcion: "Planimetría de Nuevos Accesos y Adecuación de Calzadas Internas ET Villa Quinteros", disciplina: "Civil / Vial", revision: "A", proyecto: "ET Villa Quinteros", estado: "En Revisión", selloApc: false, fecha: "2025-12-28" },
-  { codigo: "ET-VQ-OC-PL-501", descripcion: "Bases de Hormigón Armado para Nuevos Transformadores de Medición (TI / TV) 132 kV", disciplina: "Civil / Estructuras", revision: "0", proyecto: "ET Villa Quinteros", estado: "Aprobado", selloApc: true, fecha: "2026-01-09" },
-  { codigo: "ET-VQ-OEM-PL-300", descripcion: "Disposición Electromecánica de Ampliación de Campo de Entrada LAT 132 kV", disciplina: "Electromecánico", revision: "A", proyecto: "ET Villa Quinteros", estado: "En Revisión", selloApc: false, fecha: "2026-01-17" },
-  { codigo: "ET-VQ-OEM-PL-313", descripcion: "Vinculación de Malla de Puesta a Tierra Existente con Nuevo Sector de Ampliación", disciplina: "Puesta a Tierra", revision: "0", proyecto: "ET Villa Quinteros", estado: "Aprobado", selloApc: true, fecha: "2026-01-23" },
-  { codigo: "ET-VQ-OEM-ET-001", descripcion: "Especificación Técnica para Transformadores de Corriente y Tensión 132 kV", disciplina: "Equipos", revision: "0", proyecto: "ET Villa Quinteros", estado: "Aprobado", selloApc: true, fecha: "2025-12-12" },
-  { codigo: "ET-VQ-OEM-PL-320", descripcion: "Disposición de Descargadores de Sobretensión de Óxido de Zinc (ZnO) en Llegada LAT", disciplina: "Electromecánico", revision: "0", proyecto: "ET Villa Quinteros", estado: "Aprobado", selloApc: true, fecha: "2026-01-26" },
-  { codigo: "ET-VQ-TCYP-PL-100", descripcion: "Esquema Unifilar y de Protecciones Diferencial de Barras y Distancia de Línea (21)", disciplina: "Protecciones", revision: "A", proyecto: "ET Villa Quinteros", estado: "En Revisión", selloApc: false, fecha: "2026-02-03" },
-  { codigo: "ET-VQ-TCYP-DG-001", descripcion: "Integración de Señales de Telecontrol a Unidad Terminal Remota (RTU) Existente", disciplina: "Telecontrol", revision: "0", proyecto: "ET Villa Quinteros", estado: "Aprobado", selloApc: true, fecha: "2026-02-06" },
-  { codigo: "ET-VQ-TCYP-PL-200", descripcion: "Listado de Cables de Comando, Señalización y Alimentación Auxiliar de CC y CA", disciplina: "Cableado", revision: "A", proyecto: "ET Villa Quinteros", estado: "En Revisión", selloApc: false, fecha: "2026-02-08" },
-
-  // ET El Bracho (4 planos)
-  { codigo: "ET-BR-OC-MD-501", descripcion: "Estudio Geotécnico y Verificación de Estabilidad para Campo de Salida ET El Bracho", disciplina: "Geotecnia", revision: "0", proyecto: "ET El Bracho", estado: "Aprobado", selloApc: true, fecha: "2025-12-03" },
-  { codigo: "ET-BR-OC-PL-500", descripcion: "Plano de Replanteo y Fundaciones de Pórtico Terminal de Salida 132 kV", disciplina: "Civil / Replanteo", revision: "A", proyecto: "ET El Bracho", estado: "En Revisión", selloApc: false, fecha: "2026-01-11" },
-  { codigo: "ET-BR-OEM-PL-300", descripcion: "Disposición Electromecánica y Vano Flojo de Salida de Línea hacia Villa Quinteros", disciplina: "Electromecánico", revision: "0", proyecto: "ET El Bracho", estado: "Aprobado", selloApc: true, fecha: "2026-01-19" },
-  { codigo: "ET-BR-TCYP-PL-101", descripcion: "Adecuación de Paneles de Protección y Acople Óptico de Teleprotección ET El Bracho", disciplina: "Protecciones", revision: "A", proyecto: "ET El Bracho", estado: "En Revisión", selloApc: false, fecha: "2026-02-05" }
-];
+// Sin registros estáticos simulados: los planos emitidos se sincronizan desde Google Drive / Elenco oficial.
+export const PLANOS_INICIALES_FIJOS: Plano[] = [];
 
 // Sin datos inventados: los cruces reales se sincronizan desde las subcarpetas de "interferencias" en Google Drive.
 export const INTERFERENCIAS_INICIALES: Interferencia[] = [];

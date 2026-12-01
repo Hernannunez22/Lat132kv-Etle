@@ -1,5 +1,6 @@
-import React, { useEffect, useRef } from 'react';
-import { AppProvider, useApp } from './context/AppContext';
+import React, { startTransition, useEffect, useRef } from 'react';
+import { AppProvider } from './context/AppContext';
+import { useUI } from './context/UIContext';
 import type { TabType } from './types';
 import { Header } from './components/Header';
 import { Navbar } from './components/Navbar';
@@ -40,7 +41,7 @@ const HashNavigationSync: React.FC = () => {
     setIsHitosModalOpen,
     isPliegosModalOpen,
     setIsPliegosModalOpen,
-  } = useApp();
+  } = useUI();
 
   const skipNextPushRef = useRef(false);
   const modalStateRef = useRef({ isSettingsOpen, isHitosModalOpen, isPliegosModalOpen, activeTab });
@@ -53,7 +54,9 @@ const HashNavigationSync: React.FC = () => {
     const raw = window.location.hash.replace(/^#/, '') as TabType;
     if (VALID_TABS.includes(raw) && raw !== 'dashboard') {
       skipNextPushRef.current = true;
-      setActiveTab(raw);
+      startTransition(() => {
+        setActiveTab(raw);
+      });
     } else if (!window.location.hash) {
       try {
         window.history.replaceState({ tab: 'dashboard' }, '', '#dashboard');
@@ -90,21 +93,21 @@ const HashNavigationSync: React.FC = () => {
       } = modalStateRef.current;
 
       if (cfgOpen) {
-        setIsSettingsOpen(false);
+        startTransition(() => setIsSettingsOpen(false));
         try {
           window.history.pushState({ tab: curTab }, '', `#${curTab}`);
         } catch {}
         return;
       }
       if (hitosOpen) {
-        setIsHitosModalOpen(false);
+        startTransition(() => setIsHitosModalOpen(false));
         try {
           window.history.pushState({ tab: curTab }, '', `#${curTab}`);
         } catch {}
         return;
       }
       if (pliegosOpen) {
-        setIsPliegosModalOpen(false);
+        startTransition(() => setIsPliegosModalOpen(false));
         try {
           window.history.pushState({ tab: curTab }, '', `#${curTab}`);
         } catch {}
@@ -115,7 +118,7 @@ const HashNavigationSync: React.FC = () => {
       const resolvedTab: TabType = VALID_TABS.includes(nextHash) ? nextHash : 'dashboard';
       if (resolvedTab !== curTab) {
         skipNextPushRef.current = true;
-        setActiveTab(resolvedTab);
+        startTransition(() => setActiveTab(resolvedTab));
       }
     };
 
@@ -127,35 +130,27 @@ const HashNavigationSync: React.FC = () => {
 };
 
 const MainContent: React.FC = () => {
-  const { renderedTab } = useApp();
-  const dashboardMountedRef = useRef(false);
-  if (renderedTab === 'dashboard') {
-    dashboardMountedRef.current = true;
-  }
+  const { activeTab } = useUI();
 
   return (
     <main className="flex-1 overflow-y-auto overflow-x-hidden pb-24 safe-bottom relative w-full">
       <div className="max-w-6xl mx-auto p-3 sm:p-4 lg:p-6 w-full">
-        {dashboardMountedRef.current && (
-          <div className={renderedTab === 'dashboard' ? 'block' : 'hidden'}>
-            <DashboardTab />
-          </div>
-        )}
-        {renderedTab === 'planos' && <PlanosTab />}
-        {renderedTab === 'comparador' && <ComparadorTab />}
-        {renderedTab === 'hitos' && <HitosTab />}
-        {renderedTab === 'minutas' && <MinutasTab />}
-        {renderedTab === 'informes' && <InformesTab />}
-        {renderedTab === 'interferencias' && <InterferenciasTab />}
-        {renderedTab === 'anotador' && <AnotadorTab />}
-        {renderedTab === 'chat' && <ChatTab />}
+        {activeTab === 'dashboard' && <DashboardTab />}
+        {activeTab === 'planos' && <PlanosTab />}
+        {activeTab === 'comparador' && <ComparadorTab />}
+        {activeTab === 'hitos' && <HitosTab />}
+        {activeTab === 'minutas' && <MinutasTab />}
+        {activeTab === 'informes' && <InformesTab />}
+        {activeTab === 'interferencias' && <InterferenciasTab />}
+        {activeTab === 'anotador' && <AnotadorTab />}
+        {activeTab === 'chat' && <ChatTab />}
       </div>
     </main>
   );
 };
 
 const ModalsContainer: React.FC = () => {
-  const { isPliegosModalOpen, setIsPliegosModalOpen } = useApp();
+  const { isPliegosModalOpen, setIsPliegosModalOpen } = useUI();
 
   return (
     <>
@@ -163,7 +158,7 @@ const ModalsContainer: React.FC = () => {
       <ModalEditorHitos />
       <ModalCargarPliegos 
         isOpen={isPliegosModalOpen} 
-        onClose={() => setIsPliegosModalOpen(false)} 
+        onClose={() => startTransition(() => setIsPliegosModalOpen(false))} 
       />
     </>
   );
